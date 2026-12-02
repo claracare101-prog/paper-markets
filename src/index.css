@@ -1,0 +1,20 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html, body, #root { height: 100%; }
+body { background: #0b0e11; color: #e6edf3; font-family: Inter, system-ui, sans-serif; }
+* { scrollbar-width: thin; scrollbar-color: #2a3644 transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb { background: #2a3644; border-radius: 4px; }
+input[type='range'] { accent-color: #0ecb81; }
+/* Wallet-adapter default is purple — restyle to the PaperMarkets palette. */
+.wallet-adapter-button { background: #2ebd85 !important; color: #0b0e11 !important; font-weight: 700 !important; }
+.wallet-adapter-button:hover { background: #0ecb81 !important; }
+.wallet-adapter-button:not([disabled]):hover { background: #0ecb81 !important; }
+.wallet-adapter-modal-wrapper { background: #10151c !important; }
+.wallet-adapter-modal-title { color: #e6edf3 !important; }
+.wallet-adapter-modal-list li { color: #e6edf3 !important; }
+input[type='number']::-webkit-outer-spin-button,
+input[type='number']::-webkit-inner-spin-button { -webkit-appearance: none; }
