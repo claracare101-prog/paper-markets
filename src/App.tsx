@@ -20,6 +20,7 @@ import { loadBoard, recordBoardEntry, shortWallet, type BoardEntry } from './lib
 import { loadAnchors, recordAnchor, type AnchorRecord } from './lib/anchors'
 import { fetchJupiterMarkets, type JupiterMarket } from './lib/jupiter'
 import { fetchPythPricesLive, formatPythAge, isPythStale, pythDivergencePct, solscanAccountUrl, type PythQuote } from './lib/pyth'
+import { fetchVelocityMarketLive, solscanAccountUrl as velocitySolscanUrl, type VelocityMarket } from './lib/velocity'
 import { liqPrice, loadAccount, openFee, resetAccount, saveAccount, uid, unrealizedPnl, type AccountState, type Position, type Side } from './lib/store'
 import { accountRisk, formatHolding, positionRisk } from './lib/risk'
 import {
@@ -228,6 +229,12 @@ function PaperApp() {
   const [pyth, setPyth] = useState<Record<string, PythQuote | null> | null>(null)
   const [pythError, setPythError] = useState(false)
   const [pythEndpoint, setPythEndpoint] = useState<string | null>(null)
+  // Velocity SOL-PERP market, read on-chain (see src/lib/velocity.ts).
+  // Drift is dead (paused 1 Apr 2026) — Velocity is its live successor.
+  // Same degrade rule as Pyth: a failed poll never touches the app.
+  const [velocity, setVelocity] = useState<VelocityMarket | null>(null)
+  const [velocityError, setVelocityError] = useState(false)
+  const [velocityEndpoint, setVelocityEndpoint] = useState<string | null>(null)
   const [anchors, setAnchors] = useState<AnchorRecord[]>(loadAnchors)
   // Margin-call alerts — the app's ONE alert system (src/lib/alerts.ts).
   // Threshold is user-settable (default 10%); history persists in
@@ -393,6 +400,31 @@ function PaperApp() {
         setPythError(false)
       } catch {
         if (alive) setPythError(true)
+      }
+    }
+    load()
+    const timer = window.setInterval(load, 30000)
+    return () => { alive = false; window.clearInterval(timer) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // --- Velocity SOL-PERP market, read on-chain (read-only) --------------
+  // The live perp engine behind the paper perps: one getAccountInfo for
+  // the market account, plus getSlot for freshness. Polled every 30s.
+  // If Velocity is unreachable or the market stops being Active, the
+  // panel degrades to a retry note — the rest of the app never depends
+  // on it.
+  useEffect(() => {
+    let alive = true
+    const load = async () => {
+      try {
+        const { market, endpoint } = await fetchVelocityMarketLive()
+        if (!alive) return
+        setVelocity(market)
+        setVelocityEndpoint(endpoint)
+        setVelocityError(false)
+      } catch {
+        if (alive) setVelocityError(true)
       }
     }
     load()
@@ -1020,6 +1052,51 @@ function PaperApp() {
                 )}
               </Panel>
 
+              <Panel title="Velocity SOL-PERP — the live perp engine · Solana mainnet (read-only)" right={<span className="text-[11px] normal-case text-dim">live · {velocityEndpoint ? new URL(velocityEndpoint).host : 'mainnet RPC'}</span>}>
+                {velocity === null ? (
+                  <p className="text-sm text-mut">{velocityError ? 'Velocity market unavailable — retrying. Your paper positions above are unaffected.' : 'Reading the Velocity SOL-PERP market account on Solana mainnet…'}</p>
+                ) : (
+                  <>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[640px] text-left text-sm">
+                        <thead>
+                          <tr className="text-[11px] uppercase tracking-wide text-dim">
+                            <th className="py-1 pr-2">Market</th><th className="py-1 pr-2">Mark (AMM)</th><th className="py-1 pr-2">Oracle</th><th className="py-1 pr-2">5-min twap</th>
+                            <th className="py-1 pr-2">Funding / hr</th><th className="py-1 pr-2">Open interest</th><th className="py-1 pr-2">24h volume</th><th className="py-1 pr-2">Last trade</th><th className="py-1 pr-2">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr className="border-t border-line font-mono text-[13px]">
+                            <td className="py-2 pr-2 font-sans font-bold">SOL<span className="text-dim">-PERP</span>{' '}
+                              <a className="text-[11px] font-normal text-dim underline" href={velocitySolscanUrl(velocity.marketAccount)} target="_blank" rel="noreferrer" title={`Velocity market account ${velocity.marketAccount}`}>market ↗</a>
+                            </td>
+                            <td className="py-2 pr-2 font-bold">${velocity.markPrice.toFixed(2)}</td>
+                            <td className="py-2 pr-2">${velocity.oraclePrice.toFixed(2)}</td>
+                            <td className="py-2 pr-2">${velocity.markTwap5min.toFixed(2)}</td>
+                            <td className={`py-2 pr-2 font-bold ${velocity.fundingPctPerHour < 0 ? 'text-down' : 'text-up'}`}>
+                              {velocity.fundingPctPerHour >= 0 ? '+' : ''}{velocity.fundingPctPerHour.toFixed(4)}%
+                            </td>
+                            <td className="py-2 pr-2">${Math.round(velocity.openInterestUsd).toLocaleString('en-US')}<span className="text-dim"> ({velocity.openInterestSol.toFixed(0)} SOL)</span></td>
+                            <td className="py-2 pr-2">${Math.round(velocity.volume24hUsd).toLocaleString('en-US')}</td>
+                            <td className="py-2 pr-2">{formatPythAge(Math.max(0, Math.floor(nowMs / 1000) - velocity.lastTradeTs))}</td>
+                            <td className={`py-2 pr-2 font-sans font-bold ${velocity.stale ? 'text-gold' : 'text-up'}`}>
+                              {velocity.stale ? `STALE (${velocity.slotAge} slots)` : 'LIVE'}
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                    <p className="mt-2 text-[11px] leading-relaxed text-dim">
+                      Velocity is the live perpetuals venue on Solana mainnet (program <span className="font-mono">vELoC1aud…BDZ1P</span>) — the successor of Drift, whose program was paused 1 Apr 2026 after an exploit; its frozen SOL-PERP account still sits on-chain at $83.95, which is why we read Velocity instead.
+                      The mark is the AMM reserve price read straight from the market account (program <span className="font-mono">FDejXbUr…HbyJorY</span>), the oracle is Velocity&apos;s Pyth Lazer feed, funding settles hourly (negative = shorts pay longs).
+                      Longs {velocity.longSol.toFixed(0)} SOL vs shorts {Math.abs(velocity.shortSol).toFixed(0)} SOL.
+                      Velocity is a young venue (relaunch Jul 2026, fresh state), so its open interest and volume are small — the real numbers, verifiable on-chain in one click.
+                      Your paper perps above are simulated against the Jupiter/CoinGecko spot, not traded here — this panel is the live engine they mirror.
+                    </p>
+                  </>
+                )}
+              </Panel>
+
               {activeMarginCalls.length > 0 && (
                 <div className="rounded border border-down/60 bg-down/15 px-3 py-2 text-sm font-bold text-down" role="alert">
                   ⚠ MARGIN CALL — {activeMarginCalls.length} position{activeMarginCalls.length > 1 ? 's are' : ' is'} within {alertThreshold}% of liquidation:{' '}
@@ -1333,6 +1410,7 @@ function PaperApp() {
               <li><b className="text-txt">Copy trading:</b> mirror a simulated trader&apos;s open positions, scaled to your balance (they are labelled demo personas — the real board is keyed by wallet address). Your own account is ranked on the real board when a wallet is connected.</li>
               <li><b className="text-txt">Real perps, read live:</b> the panel under the chart shows Jupiter Perpetuals&apos; live mainnet prices, volume and long/short utilization — a real on-chain Solana perps venue, read-only. The spread column benchmarks our paper spot against the real perp price.</li>
               <li><b className="text-txt">Pyth oracle, read on-chain:</b> the panel under the Jupiter panel reads Pyth&apos;s live price-feed accounts straight from Solana mainnet (no API, no key) — price, confidence interval and publish time per market, with the divergence from our paper spot. BONK&apos;s feed has no live updater, so it shows STALE honestly instead of a fresh-looking number.</li>
+              <li><b className="text-txt">Velocity SOL-PERP, read on-chain:</b> the panel under the Pyth panel reads the live perp market account of Velocity — the venue that succeeded Drift (paused 1 Apr 2026) — straight from Solana mainnet: AMM mark price, Pyth Lazer oracle price, hourly funding, open interest and 24h volume, with a Solscan link to the account so you can verify every number. Its volume is still small (young venue, fresh state since Jul 2026), and the panel says so instead of hiding it.</li>
               <li><b className="text-txt">On-chain footprint (optional):</b> connect Phantom on devnet and anchor your trade journal — a memo transaction carrying only the SHA-256 hash of your journal. No real funds, ever. It needs a little devnet SOL in the wallet (free from faucet.solana.com — it works from a phone browser).</li>
               <li><b className="text-txt">Weekly Sprint tournament:</b> a 7-day paper-trading sprint (Mon–Mon UTC). Every trader in this browser joins automatically, guest or wallet, ranked by PnL% since the sprint started; the winner (best PnL% with at least one closed trade) is announced when the sprint ends. Play money only — there is no real prize.</li>
               <li><b className="text-txt">Risk dashboard:</b> each open position shows its distance to liquidation; the dashboard shows your win rate, max drawdown, average holding time, profit factor and fees paid — all computed from the paper trades you actually made, never from seeded numbers.</li>

@@ -78,6 +78,7 @@ as memo transactions — without anyone spending a cent.
   markets still resolve on the CoinGecko rule — Pyth is an independent
   on-chain witness, not the resolver. Logic in `src/lib/pyth.ts`
   (13 unit tests, including the real captured SOL account bytes as fixture).
+- **Velocity SOL-PERP — the live perp engine, read on-chain (read-only)** — a panel under the Pyth panel reads the SOL-PERP market account of Velocity straight from Solana mainnet (program `vELoC1audYbSYVRXn1vPaV8Axoa9oU6BYmNGZZBDZ1P`, market `FDejXbUrSy6zayBCL5xuk2SXLHZgr8ppfFTLcHbyJorY`): AMM mark price, Pyth Lazer oracle price, 5-min twap, hourly funding, open interest (long vs short) and 24h volume, plus a Solscan link to the account. Velocity is the successor of Drift — Drift's program was paused 1 Apr 2026 after a $285M exploit and its SOL-PERP account is frozen at 2026-04-01 18:00 UTC (mark ~$83.95 vs spot $68.50), so Drift is deliberately NOT used. Velocity was verified live 4 Dec 2026: 49 bytes changed in 60 s, mark 5-min twap $68.429919 vs CoinGecko $68.48, oracle $68.458744. Velocity is a young venue (relaunch Jul 2026, fresh state), so its open interest (~$142k) and 24h volume (~$74k) are small — the panel shows the real numbers, not inflated ones. Logic in `src/lib/velocity.ts` (11 unit tests, including the real captured market account bytes as fixture).
 - **Prediction markets** — 6 pre-seeded Yes/No price-target markets
   (e.g. "SOL above $75 by Fri Dec 4?", "BTC above $62,000 by Tue Dec 8?").
   Shares cost their implied probability and pay $1.00 if they win. At
@@ -141,7 +142,7 @@ as memo transactions — without anyone spending a cent.
 ```bash
 npm install
 npm run dev      # local dev server, http://localhost:5173
-npm test         # 97 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share, alerts, pyth oracle
+npm test         # 108 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share, alerts, pyth oracle, velocity perp market
 npm run build    # production static build in dist/
 npm run preview  # serve the production build locally
 ```
@@ -209,11 +210,13 @@ docs/
     Pyth prices are read directly from the on-chain pull-oracle accounts
     (`src/lib/pyth.ts`) instead of Hermes — the legacy Pyth SOL account
     `H6ARHf6YXhGYeQfUzQNGk6rDNnLBQKrenN712K4AQJEG` is frozen (not updated
-    since 2024) and is not used. A live on-chain order book was not built:
-    Phoenix/Drift order-book APIs are unreachable from the build VM and
-    deserializing an on-chain book without their SDKs is out of scope for
-    this round; the oracle panel above is the on-chain data that could be
-    verified real.
+    since 2024) and is not used. A live on-chain order book was not built
+    from Phoenix (its books are effectively dead: SOL/USDC best bid $60.03
+    / ask $133.82, a 122.9% spread) or from Drift (paused 1 Apr 2026, its
+    market account frozen) — instead the live perp engine is read from
+    Velocity, Drift's successor: the SOL-PERP market account is decoded
+    directly from its on-chain bytes (`src/lib/velocity.ts`), verified
+    live 4 Dec 2026.
 - **Fees:** 0.06% taker fee on notional per open/close — the same 0.06%
   Jupiter Perpetuals charges on mainnet. **Liquidation:**
   isolated margin, 0.5% maintenance margin.
