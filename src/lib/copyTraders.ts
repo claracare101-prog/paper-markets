@@ -1,6 +1,8 @@
-// Seeded copy-trading personas. These are fictional paper traders with fixed
-// track records so the leaderboard is stable and realistic; their open
-// positions are the ones a user mirrors when they hit "Copy".
+// Seeded copy-trading personas — SIMULATED traders, not real people.
+// They exist so copy trading can be tried instantly. The UI labels them
+// "Simulated traders — demo personas" in a section kept separate from the
+// wallet-keyed real board (see src/lib/leaderboard.ts). Never present
+// these names, win rates or follower counts as real users.
 export interface CopyPosition {
   symbol: string
   side: 'long' | 'short'
