@@ -7,6 +7,20 @@ Hackathon ($51,000, Dec 1–8 2026): a perp terminal, price-target prediction
 markets, and copy trading — all with play money, live prices, and an optional
 Solana devnet wallet connection.
 
+## Demo
+
+![PaperMarkets demo — terminal, open a position, copy a trader](docs/screenshots/demo.gif)
+
+Video (32s, 1 MB): [demo-video.mp4](https://claracare101-prog.github.io/paper-markets/demo-video.mp4)
+
+### Screenshots (3 Dec 2026, live data)
+
+![Terminal — live chart, Jupiter real-perps panel, order ticket](docs/screenshots/terminal.png)
+
+![Copy trading — wallet-keyed real board above labelled simulated traders](docs/screenshots/copy-trading.png)
+
+![Prediction markets — Yes/No price targets, auto-resolved](docs/screenshots/predictions.png)
+
 ## Why this is a real product
 
 Most people will never open a leveraged perp — the first trade is scary,
@@ -17,19 +31,34 @@ terminal, test a thesis, copy a trader, then decide if you ever want to
 trade for real. The same loop works as an onboarding funnel for any Solana
 perps DEX: paper traders today are funded traders tomorrow.
 
-Why Solana: cheap, fast settlement makes the play-money loop feel instant,
-and devnet gives the app a real on-chain footprint — trade journals can be
-anchored on-chain as memo transactions — without anyone spending a cent.
+Why Solana: cheap, fast settlement makes the play-money loop feel instant;
+the app reads live perp data from Jupiter Perpetuals, a real on-chain Solana
+perps venue, and benchmarks every paper price against it; and devnet gives
+the app a real on-chain footprint — trade journals can be anchored on-chain
+as memo transactions — without anyone spending a cent.
 
 ## Features
 
 - **Perp terminal** — SOL, BTC, ETH, JUP, BONK. Candlestick chart
-  (lightweight-charts) + a live price line, both from CoinGecko. Long/short,
+  (lightweight-charts) + a live price line. Long/short,
   1–20x leverage slider, margin, liquidation price and estimated fees shown
   before you trade. Positions table with live mark price, unrealized PnL,
   ROE and Close. Auto-liquidation when mark hits the liquidation price.
   Trade history. Paper balance starts at **$10,000 play USDC** and updates
   with realized PnL. Everything persists in localStorage.
+- **Chart that cannot go blank** — prices come from CoinGecko with a
+  CoinPaprika fallback, and every deploy bakes in a build-time snapshot
+  (`scripts/fetch-snapshot.mjs`, run by `prebuild`) of prices + 1d/7d
+  candles for all five markets. If every live source fails, the chart and
+  ticker keep rendering from the snapshot, labelled with its time
+  ("CACHED SNAPSHOT", "Cached chart" badge) instead of an error.
+- **Real perps — Jupiter (read-only)** — a panel under the chart shows
+  live mainnet data from Jupiter Perpetuals, a real on-chain Solana perps
+  venue: perp price, 24h range/volume, long/short utilization and borrow
+  rates. A spread column benchmarks our paper spot against the real perp
+  price. Jupiter's 0.06% open fee is the same fee our paper trades charge.
+  No wallet, no signing; the panel degrades to a retry note if Jupiter is
+  unreachable.
 - **Prediction markets** — 6 pre-seeded Yes/No price-target markets
   (e.g. "SOL above $75 by Fri Dec 4?", "BTC above $62,000 by Tue Dec 8?").
   Shares cost their implied probability and pay $1.00 if they win. At
@@ -37,16 +66,28 @@ anchored on-chain as memo transactions — without anyone spending a cent.
   — YES wins iff price is above target. The rule is one deterministic pure
   function, `resolveMarket()` in `src/lib/resolution.ts` (commented, no
   oracle, no admin override). Payouts are credited automatically.
-- **Copy trading / leaderboard** — 8 seeded paper-trader personas with win
-  rates, total PnL and open positions. Your paper account is ranked on the
-  same board. Hit **Copy** on any trader to mirror their open positions,
-  scaled to your balance.
+- **Copy trading / leaderboard** — the real board is keyed by wallet
+  address: connect a wallet and trade, and your paper account takes its
+  rank (`src/lib/leaderboard.ts`). Below it, 8 seeded personas are kept
+  for instant copy trading but labelled honestly as
+  **"Simulated traders — demo personas, not real people"** and never mixed
+  into the real board. Hit **Copy** on any simulated trader to mirror
+  their open positions, scaled to your balance.
 - **Wallet + on-chain footprint** — Connect Phantom on **devnet** via
   wallet-adapter; shows your truncated address and devnet SOL balance. The
   app works fully in **guest mode** with no wallet. The Journal view lists
   your trades and offers **"Anchor journal on devnet"**, which sends a memo
   transaction (SystemProgram + Memo) recording the SHA-256 hash of your
   journal — best effort, never blocking, never requires real funds.
+  Successful anchors are stored with their tx signature + explorer link.
+  Status 3 Dec 2026: the anchor transaction itself is proven — its exact
+  instructions simulate successfully on devnet (`err: null`, memo log
+  visible) — but a live anchor still needs 10,000 lamports of devnet SOL
+  in the wallet, and every faucet route from the build VM is blocked
+  (RPC faucet closed, web faucet captcha never verifies from the VM,
+  on-chain PoW faucets drained). It works the moment the wallet holds
+  devnet SOL (free from faucet.solana.com, which works from a phone
+  browser).
 - **Polish** — dark pro-terminal layout (left market list, center chart +
   positions, right order ticket + leaderboard), live price ticker, "How it
   works" explainer. No purple gradients, no lorem ipsum, no placeholder
@@ -72,25 +113,38 @@ src/
   index.css           Tailwind + wallet-adapter restyle
   lib/
     markets.ts        Market defs, formatting, fee/liquidation constants
-    prices.ts         CoinGecko client (live prices + candles)
+    prices.ts         CoinGecko (primary) + CoinPaprika (fallback) + snapshot
+    jupiter.ts        Live Jupiter Perpetuals data (read-only, mainnet)
+    leaderboard.ts    Wallet-keyed real board (localStorage)
+    anchors.ts        Anchored journal records (tx sig + explorer link)
     store.ts          Paper-account state, localStorage, perp math
     resolution.ts     Deterministic prediction-market resolution (pure fns)
-    copyTraders.ts    Seeded copy-trading personas
+    copyTraders.ts    Seeded SIMULATED copy-trading personas (labelled)
+scripts/
+  fetch-snapshot.mjs  Build-time price/candle snapshot (runs as prebuild)
+docs/
+  screenshots/        Demo GIF + screenshots (terminal, copy, predictions)
 ```
 
 - **Stack:** Vite + React 18 + TypeScript, Tailwind CSS, lightweight-charts,
   `@solana/wallet-adapter` (Phantom) + `@solana/web3.js`, cluster = devnet.
 - **Static only:** no backend, no server, no database. State lives in the
   browser (localStorage key `papermarkets-v1`).
-- **Price source:** CoinGecko free API, no key. One combined call polls all
-  five markets every 5s (well under the free-tier limit); chart data is
-  cached per market/timeframe; rate limits back off gracefully and the UI
-  says so instead of showing stale numbers as live.
+- **Price sources:** CoinGecko free API, no key. One combined call polls all
+  five markets every 5s (well under the free-tier limit). If CoinGecko
+  rate-limits, the app falls back to CoinPaprika (`/v1/tickers/{id}` — JUP
+  is `jup-jupiter-exchange-token`, verified; `jup-jupiter` is a different
+  token and is not used), and finally to the build-time snapshot baked into
+  the deploy. The chart never shows an error state: it renders from the
+  snapshot, labelled with its fetch time.
   - Correct CoinGecko id for JUP is `jupiter-exchange-solana` — the id
     `jupiter` is a different token and is not used.
-  - Deliberately not used: Jupiter price API (unreachable from the build
-    VM), Binance (geo-blocked 451), Pyth Hermes (401).
-- **Fees:** 0.06% taker fee on notional per open/close. **Liquidation:**
+  - Deliberately not used: Jupiter price API (404), Binance (geo-blocked
+    451), Pyth Hermes (401), Drift DLOB + Phoenix API (unreachable from
+    the build VM). Jupiter *Perpetuals* market data (a different API,
+    `perps-api.jup.ag`) is used read-only for the real-perps panel.
+- **Fees:** 0.06% taker fee on notional per open/close — the same 0.06%
+  Jupiter Perpetuals charges on mainnet. **Liquidation:**
   isolated margin, 0.5% maintenance margin.
 
 ## Disclaimer
