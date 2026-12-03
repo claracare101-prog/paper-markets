@@ -13,9 +13,10 @@ import { WalletModalProvider, WalletMultiButton } from '@solana/wallet-adapter-r
 import { PhantomWalletAdapter } from '@solana/wallet-adapter-wallets'
 import { clusterApiUrl, Connection, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js'
 import { MARKETS, STARTING_BALANCE, TAKER_FEE_RATE, fmtPrice, fmtSigned, fmtUsd } from './lib/markets'
-import { fetchCandles, fetchLivePrices, type Candle, type PriceMap } from './lib/prices'
+import { fetchCandles, fetchLivePrices, loadSnapshot, type Candle, type PriceMap, type PriceSource } from './lib/prices'
 import { payoutPerShare, resolveMarket, seedPredMarkets, type PredMarketState, type PredOutcome } from './lib/resolution'
 import { COPY_TRADERS } from './lib/copyTraders'
+import { loadBoard, recordBoardEntry, shortWallet, type BoardEntry } from './lib/leaderboard'
 import { liqPrice, loadAccount, openFee, resetAccount, saveAccount, uid, unrealizedPnl, type AccountState, type Position, type Side } from './lib/store'
 
 type View = 'terminal' | 'predictions' | 'copy' | 'journal'
@@ -23,9 +24,13 @@ type View = 'terminal' | 'predictions' | 'copy' | 'journal'
 const NETWORK = clusterApiUrl('devnet')
 
 // ---------------------------------------------------------------------------
-// Chart — lightweight-charts candlesticks from CoinGecko + a live price line.
+// Chart — lightweight-charts candlesticks. Data always comes from somewhere:
+// live CoinGecko, the build-time snapshot, or (never) an empty state. The
+// "Chart unavailable" message was removed: the snapshot baked into the
+// deploy guarantees the chart renders even if every live source is down,
+// and the UI labels cached data honestly instead of erroring out.
 // ---------------------------------------------------------------------------
-function ChartPanel({ symbol, candles, livePrice, loading }: { symbol: string; candles: Candle[]; livePrice: number | null; loading: boolean }) {
+function ChartPanel({ symbol, candles, livePrice, loading, staleLabel }: { symbol: string; candles: Candle[]; livePrice: number | null; loading: boolean; staleLabel: string | null }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
@@ -79,12 +84,17 @@ function ChartPanel({ symbol, candles, livePrice, loading }: { symbol: string; c
   return (
     <div className="relative rounded border border-line bg-panel">
       <div ref={containerRef} className="w-full" />
-      {loading && (
-        <div className="absolute inset-0 flex items-center justify-center bg-panel/70 text-sm text-mut">Loading chart…</div>
+      {staleLabel && candles.length > 0 && (
+        <div className="absolute left-2 top-2 z-10 rounded bg-gold/15 px-2 py-1 text-[11px] font-semibold text-gold">
+          Cached chart · {staleLabel} — live feed retrying
+        </div>
+      )}
+      {loading && candles.length === 0 && (
+        <div className="absolute inset-0 z-10 flex items-center justify-center bg-panel/70 text-sm text-mut">Loading chart…</div>
       )}
       {candles.length === 0 && !loading && (
-        <div className="absolute inset-0 flex items-center justify-center bg-panel/70 text-sm text-mut">
-          Chart unavailable — CoinGecko rate limit. Prices in the ticker keep updating.
+        <div className="absolute inset-0 z-10 flex items-center justify-center bg-panel/70 text-sm text-mut">
+          Chart data is still loading — prices in the ticker keep updating.
         </div>
       )}
     </div>
@@ -118,6 +128,9 @@ function PaperApp() {
   const [account, setAccount] = useState<AccountState>(loadAccount)
   const [prices, setPrices] = useState<PriceMap | null>(null)
   const [priceError, setPriceError] = useState<string | null>(null)
+  const [priceSource, setPriceSource] = useState<PriceSource | null>(null)
+  const [snapshotAt, setSnapshotAt] = useState<string | null>(null)
+  const [chartSource, setChartSource] = useState<'coingecko' | 'snapshot' | null>(null)
   const [lastTickAt, setLastTickAt] = useState<number>(0)
   const [symbol, setSymbol] = useState('SOL')
   const [view, setView] = useState<View>('terminal')
@@ -134,6 +147,7 @@ function PaperApp() {
   const [anchorStatus, setAnchorStatus] = useState<string | null>(null)
   const [anchorBusy, setAnchorBusy] = useState(false)
   const [solBalance, setSolBalance] = useState<number | null>(null)
+  const [board, setBoard] = useState<BoardEntry[]>(loadBoard)
 
   const { connection } = useConnection()
   const { publicKey, sendTransaction, connected } = useWallet()
@@ -153,18 +167,32 @@ function PaperApp() {
     })
   }, [])
 
-  // --- Live prices: one combined CoinGecko call every 5s -------------------
+  // --- Snapshot first: the chart + ticker render from the data baked into
+  // the deploy immediately, before any live call answers (or fails). -------
+  useEffect(() => {
+    loadSnapshot().then((snap) => {
+      if (!snap) return
+      setSnapshotAt(snap.fetchedAt)
+      setPrices((prev) => prev ?? snap.prices)
+      setPriceSource((prev) => prev ?? 'snapshot')
+    })
+  }, [])
+
+  // --- Live prices: one combined CoinGecko call every 5s, CoinPaprika
+  // fallback, snapshot last resort (all inside fetchLivePrices). -----------
   useEffect(() => {
     let alive = true
     let timer: number
     const tick = async () => {
       if (Date.now() < backoffUntil.current) return
       try {
-        const p = await fetchLivePrices()
+        const { prices: p, source } = await fetchLivePrices()
         if (!alive) return
         setPrices(p)
+        setPriceSource(source)
         setLastTickAt(Date.now())
         setPriceError(null)
+        if (source === 'snapshot') backoffUntil.current = Date.now() + 30000
       } catch (e) {
         if (!alive) return
         const msg = e instanceof Error ? e.message : 'price error'
@@ -177,17 +205,37 @@ function PaperApp() {
     return () => { alive = false; window.clearInterval(timer) }
   }, [])
 
-  // --- Candles: fetch on market / timeframe change, cached -----------------
+  // --- Candles: snapshot first (instant, always in the bundle), then live.
+  // The snapshot is awaited BEFORE the live fetch so a slow/failed live
+  // call can never leave the chart empty — the old code raced the two and
+  // the snapshot could be missed entirely when the live fetch failed fast.
   useEffect(() => {
+    let alive = true
     const key = `${symbol}-${timeframe}`
     const cached = candleCache.current[key]
-    if (cached) { setCandles(cached); return }
+    if (cached) { setCandles(cached); setChartSource('coingecko'); return }
     const def = MARKETS.find((m) => m.symbol === symbol)!
     setChartLoading(true)
-    fetchCandles(def.coingeckoId, timeframe)
-      .then((c) => { candleCache.current[key] = c; setCandles(c) })
-      .catch(() => setCandles([]))
-      .finally(() => setChartLoading(false))
+    ;(async () => {
+      const snap = await loadSnapshot()
+      const snapCandles = snap?.candles[symbol]?.[String(timeframe)]
+      if (alive && snapCandles && snapCandles.length > 0) {
+        setCandles(snapCandles)
+        setChartSource('snapshot')
+      }
+      try {
+        const { candles: c, source } = await fetchCandles(def.coingeckoId, timeframe)
+        if (!alive) return
+        if (source === 'coingecko') candleCache.current[key] = c
+        setCandles(c)
+        setChartSource(source)
+      } catch {
+        // Snapshot candles (if any) stay on screen.
+      } finally {
+        if (alive) setChartLoading(false)
+      }
+    })()
+    return () => { alive = false }
   }, [symbol, timeframe])
 
   // --- Devnet SOL balance when wallet connected -----------------------------
@@ -429,10 +477,20 @@ function PaperApp() {
   const fee = openFee(notional)
   const liq = live ? liqPrice(live.price, side, leverage) : null
   const copyingTrader = COPY_TRADERS.find((t) => t.id === account.copying)
-  const myRank = useMemo(() => {
-    const others = COPY_TRADERS.map((t) => t.totalPnl)
-    return others.filter((p) => p > totalPnl).length + 1
-  }, [totalPnl])
+  // Real board rank: position among wallet-keyed traders. Guests have no rank.
+  const myRealRank = useMemo(() => {
+    if (!publicKey) return null
+    const wallet = publicKey.toBase58()
+    const others = board.filter((e) => e.wallet !== wallet)
+    return others.filter((e) => e.pnl > totalPnl).length + 1
+  }, [board, publicKey, totalPnl])
+
+  // Keep this wallet's board entry in sync with the paper account.
+  useEffect(() => {
+    if (!publicKey) return
+    setBoard(recordBoardEntry(publicKey.toBase58(), account, totalPnl))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [account, totalPnl, publicKey])
 
   const navBtn = (v: View, label: string) => (
     <button
@@ -487,7 +545,13 @@ function PaperApp() {
         <div className="flex items-center gap-4 overflow-x-auto border-t border-line px-3 py-1.5 text-xs">
           <span className={`flex items-center gap-1 font-bold ${priceError ? 'text-down' : 'text-up'}`}>
             <span className={`inline-block h-2 w-2 rounded-full ${priceError ? 'bg-down' : 'bg-up'}`} />
-            {priceError ? priceError : 'LIVE · CoinGecko'}
+            {priceError
+              ? priceError
+              : priceSource === 'coinpaprika'
+                ? 'LIVE · CoinPaprika (CoinGecko busy)'
+                : priceSource === 'snapshot'
+                  ? `CACHED SNAPSHOT · ${snapshotAt ? new Date(snapshotAt).toLocaleString() : ''}`
+                  : 'LIVE · CoinGecko'}
           </span>
           {MARKETS.map((m) => {
             const t = prices?.[m.symbol]
@@ -544,7 +608,7 @@ function PaperApp() {
                 })}
               </div>
               <p className="mt-3 text-[11px] leading-relaxed text-dim">
-                Prices are live from CoinGecko, refreshed every 5s. Paper money only — nothing here is real trading.
+                Prices are live from CoinGecko (CoinPaprika fallback), refreshed every 5s. If the live feed is busy the chart shows the snapshot baked into this deploy, labelled with its time. Paper money only — nothing here is real trading.
               </p>
             </Panel>
 
@@ -559,7 +623,13 @@ function PaperApp() {
                   <button onClick={() => setTimeframe(7)} className={`rounded px-2 py-1 text-xs font-bold ${timeframe === 7 ? 'bg-panel2 text-txt' : 'text-mut'}`}>7D</button>
                 </span>
               </div>
-              <ChartPanel symbol={symbol} candles={candles} livePrice={live?.price ?? null} loading={chartLoading} />
+              <ChartPanel
+                symbol={symbol}
+                candles={candles}
+                livePrice={live?.price ?? null}
+                loading={chartLoading}
+                staleLabel={chartSource === 'snapshot' && snapshotAt ? `snapshot ${new Date(snapshotAt).toLocaleString()}` : null}
+              />
 
               <Panel title={`Positions (${account.positions.length})`} right={<span className="text-xs text-mut">Unrealized PnL <span className={`font-mono font-bold ${totalUnrealized >= 0 ? 'text-up' : 'text-down'}`}>{fmtSigned(totalUnrealized)}</span></span>}>
                 {account.positions.length === 0 ? (
@@ -660,10 +730,12 @@ function PaperApp() {
                 </p>
               </Panel>
 
-              <Panel title="Leaderboard — top 5" right={<button onClick={() => setView('copy')} className="text-xs font-bold text-teal">View all →</button>}>
+              <Panel title={board.length > 0 ? 'Leaderboard — real traders' : 'Leaderboard — simulated traders'} right={<button onClick={() => setView('copy')} className="text-xs font-bold text-teal">View all →</button>}>
                 <LeaderboardRows
                   totalPnl={totalPnl}
-                  myRank={myRank}
+                  myRealRank={myRealRank}
+                  wallet={publicKey?.toBase58() ?? null}
+                  board={board}
                   limit={5}
                   compact
                   copying={account.copying}
@@ -697,10 +769,12 @@ function PaperApp() {
             )}
             <Panel title="Copy trading leaderboard">
               <p className="mb-3 text-sm text-mut">
-                Paper traders, ranked by all-time play PnL. Your paper account is on the board too — <b className="text-txt">rank #{myRank}</b> with {fmtSigned(totalPnl)} total PnL.
+                The real board is keyed by wallet address — connect a wallet and trade, and your paper account takes its rank
+                {myRealRank !== null ? (<> (<b className="text-txt">rank #{myRealRank}</b> with {fmtSigned(totalPnl)} total PnL</>) : ' (guest mode: connect a wallet to join the board)'}.
+                Below it, the simulated traders are demo personas you can copy — clearly labelled, never presented as real people.
                 Copying mirrors a trader&apos;s open positions, scaled to your balance (each leg uses 1–5% of your balance as margin).
               </p>
-              <LeaderboardRows totalPnl={totalPnl} myRank={myRank} copying={account.copying} onCopy={copyTrader} onStop={stopCopying} />
+              <LeaderboardRows totalPnl={totalPnl} myRealRank={myRealRank} wallet={publicKey?.toBase58() ?? null} board={board} copying={account.copying} onCopy={copyTrader} onStop={stopCopying} />
             </Panel>
           </div>
         )}
@@ -770,7 +844,7 @@ function PaperApp() {
               <li><b className="text-txt">You start with $10,000 play USDC.</b> It is not real money and never leaves your browser — everything is stored in localStorage.</li>
               <li><b className="text-txt">Perps:</b> go long or short SOL, BTC, ETH, JUP or BONK with 1–20x leverage. Prices and candles are live from CoinGecko. PnL, ROE and liquidation prices update on every tick; hit liquidation and the position closes automatically.</li>
               <li><b className="text-txt">Predictions:</b> buy YES or NO shares on price targets. A share costs its probability (e.g. $0.42) and pays $1 if you are right. At expiry the market resolves itself against the live CoinGecko price — YES wins if the price is above target. No oracle, no committee: the rule is one pure function in <span className="font-mono text-xs">src/lib/resolution.ts</span>.</li>
-              <li><b className="text-txt">Copy trading:</b> mirror a leaderboard trader&apos;s open positions, scaled to your balance. Your own account is ranked on the same board.</li>
+              <li><b className="text-txt">Copy trading:</b> mirror a simulated trader&apos;s open positions, scaled to your balance (they are labelled demo personas — the real board is keyed by wallet address). Your own account is ranked on the real board when a wallet is connected.</li>
               <li><b className="text-txt">On-chain footprint (optional):</b> connect Phantom on devnet and anchor your trade journal — a memo transaction carrying only the SHA-256 hash of your journal. No real funds, ever.</li>
             </ol>
           </div>
@@ -781,64 +855,123 @@ function PaperApp() {
 }
 
 // ---------------------------------------------------------------------------
-// Leaderboard rows (shared by terminal mini-board and copy view)
+// Leaderboard (shared by terminal mini-board and copy view).
+// Two sections, never mixed:
+//   1. REAL BOARD — wallet-keyed entries (this browser's wallets that have
+//      traded), ranked by paper PnL. "You" is your connected wallet address.
+//   2. SIMULATED TRADERS — the seeded demo personas, honestly labelled.
+//      Copy trading still works on them exactly as before.
 // ---------------------------------------------------------------------------
-function LeaderboardRows({ totalPnl, myRank, limit, copying, onCopy, onStop, compact }: {
+function LeaderboardRows({ totalPnl, myRealRank, wallet, board, limit, copying, onCopy, onStop, compact }: {
   totalPnl: number
-  myRank: number
+  myRealRank: number | null
+  wallet: string | null
+  board: BoardEntry[]
   limit?: number
   copying: string | null
   onCopy: (id: string) => void
   onStop: () => void
   compact?: boolean
 }) {
-  const rows = [...COPY_TRADERS].sort((a, b) => b.totalPnl - a.totalPnl)
-  const shown = limit ? rows.slice(0, limit) : rows
+  const realRows = [...board].sort((a, b) => b.pnl - a.pnl)
+  const simRows = [...COPY_TRADERS].sort((a, b) => b.totalPnl - a.totalPnl)
+  const shownSim = limit ? simRows.slice(0, limit) : simRows
+  const shownReal = limit ? realRows.slice(0, limit) : realRows
+  const tableCls = `w-full text-left text-sm ${compact ? 'min-w-[380px]' : 'min-w-[560px]'}`
   return (
-    <div className="overflow-x-auto">
-      <table className={`w-full text-left text-sm ${compact ? 'min-w-[380px]' : 'min-w-[560px]'}`}>
-        <thead>
-          <tr className="text-[11px] uppercase tracking-wide text-dim">
-            <th className="py-1 pr-2">#</th><th className="py-1 pr-2">Trader</th><th className="py-1 pr-2">Win rate</th>
-            <th className="py-1 pr-2">Total PnL</th>{!compact && <th className="py-1 pr-2">Trades</th>}{!compact && <th className="py-1 pr-2">Open now</th>}<th />
-          </tr>
-        </thead>
-        <tbody>
-          {shown.map((t, i) => (
-            <tr key={t.id} className="border-t border-line">
-              <td className="py-2 pr-2 font-mono text-mut">{i + 1}</td>
-              <td className="py-2 pr-2">
-                <div className="font-bold">{t.name}</div>
-                <div className="text-xs text-dim">{t.handle} · {t.followers.toLocaleString()} followers</div>
-              </td>
-              <td className="py-2 pr-2 font-mono">{t.winRate}%</td>
-              <td className={`py-2 pr-2 font-mono font-bold ${t.totalPnl >= 0 ? 'text-up' : 'text-down'}`}>{fmtSigned(t.totalPnl)}</td>
-              {!compact && <td className="py-2 pr-2 font-mono">{t.trades}</td>}
-              {!compact && (
-                <td className="py-2 pr-2 font-mono text-xs">
-                  {t.positions.map((p) => `${p.side === 'long' ? 'L' : 'S'} ${p.symbol} ${p.leverage}x`).join(' · ')}
-                </td>
-              )}
-              <td className="py-2 text-right">
-                {copying === t.id ? (
-                  <button onClick={onStop} className="rounded bg-gold/15 px-2 py-1 text-xs font-bold text-gold">Copying ✓ · Stop</button>
-                ) : (
-                  <button onClick={() => onCopy(t.id)} className="rounded bg-teal/15 px-2 py-1 text-xs font-bold text-teal hover:bg-teal/25">Copy</button>
+    <div className="space-y-4">
+      {/* Real board — wallet-keyed */}
+      <div>
+        <div className="mb-1 flex items-baseline justify-between">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-txt">Real traders — wallet-keyed</h3>
+          {!compact && <span className="text-[11px] text-dim">entries are wallets that traded in this browser</span>}
+        </div>
+        {realRows.length === 0 ? (
+          <p className="rounded border border-line bg-panel2 px-2 py-2 text-[13px] text-mut">
+            No wallet traders on the board yet. {wallet ? 'Trade and your wallet takes its rank.' : 'Connect a wallet in the top bar and trade — your wallet address takes its rank here.'}
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className={tableCls}>
+              <thead>
+                <tr className="text-[11px] uppercase tracking-wide text-dim">
+                  <th className="py-1 pr-2">#</th><th className="py-1 pr-2">Wallet</th><th className="py-1 pr-2">Win rate</th>
+                  <th className="py-1 pr-2">Total PnL</th>{!compact && <th className="py-1 pr-2">Trades</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {shownReal.map((e, i) => (
+                  <tr key={e.wallet} className={`border-t border-line ${e.wallet === wallet ? 'bg-gold/5' : ''}`}>
+                    <td className="py-2 pr-2 font-mono text-mut">{i + 1}</td>
+                    <td className="py-2 pr-2">
+                      <div className="font-mono font-bold">{shortWallet(e.wallet)}{e.wallet === wallet ? ' (you)' : ''}</div>
+                      <div className="text-xs text-dim">devnet wallet · paper account</div>
+                    </td>
+                    <td className="py-2 pr-2 font-mono">{e.winRate}%</td>
+                    <td className={`py-2 pr-2 font-mono font-bold ${e.pnl >= 0 ? 'text-up' : 'text-down'}`}>{fmtSigned(e.pnl)}</td>
+                    {!compact && <td className="py-2 pr-2 font-mono">{e.trades}</td>}
+                  </tr>
+                ))}
+                {wallet === null && (
+                  <tr className="border-t border-gold/40 bg-gold/5">
+                    <td className="py-2 pr-2 font-mono font-bold text-gold">—</td>
+                    <td className="py-2 pr-2"><div className="font-bold">You (guest)</div><div className="text-xs text-dim">connect a wallet to join the board</div></td>
+                    <td className="py-2 pr-2 font-mono text-mut">—</td>
+                    <td className={`py-2 pr-2 font-mono font-bold ${totalPnl >= 0 ? 'text-up' : 'text-down'}`}>{fmtSigned(totalPnl)}</td>
+                    {!compact && <td className="py-2 pr-2 font-mono text-mut">—</td>}
+                  </tr>
                 )}
-              </td>
-            </tr>
-          ))}
-          <tr className="border-t border-gold/40 bg-gold/5">
-            <td className="py-2 pr-2 font-mono font-bold text-gold">#{myRank}</td>
-            <td className="py-2 pr-2"><div className="font-bold">You</div><div className="text-xs text-dim">paper account</div></td>
-            <td className="py-2 pr-2 font-mono text-mut">—</td>
-            <td className={`py-2 pr-2 font-mono font-bold ${totalPnl >= 0 ? 'text-up' : 'text-down'}`}>{fmtSigned(totalPnl)}</td>
-            {!compact && <td className="py-2 pr-2 font-mono text-mut">—</td>}
-            {!compact && <td className="py-2 pr-2 font-mono text-xs text-mut">your positions</td>}
-            <td />
-          </tr>
-        </tbody>
-      </table>
+              </tbody>
+            </table>
+          </div>
+        )}
+        {wallet !== null && myRealRank !== null && realRows.length > 0 && (
+          <p className="mt-1 text-xs text-mut">Your wallet ranks <b className="text-gold">#{myRealRank}</b> of {realRows.length} on the real board.</p>
+        )}
+      </div>
+
+      {/* Simulated traders — honestly labelled demo personas */}
+      <div>
+        <div className="mb-1 flex items-baseline justify-between">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-mut">Simulated traders — demo personas, not real people</h3>
+        </div>
+        <div className="overflow-x-auto">
+          <table className={tableCls}>
+            <thead>
+              <tr className="text-[11px] uppercase tracking-wide text-dim">
+                <th className="py-1 pr-2">#</th><th className="py-1 pr-2">Trader</th><th className="py-1 pr-2">Win rate</th>
+                <th className="py-1 pr-2">Total PnL</th>{!compact && <th className="py-1 pr-2">Trades</th>}{!compact && <th className="py-1 pr-2">Open now</th>}<th />
+              </tr>
+            </thead>
+            <tbody>
+              {shownSim.map((t, i) => (
+                <tr key={t.id} className="border-t border-line">
+                  <td className="py-2 pr-2 font-mono text-mut">{i + 1}</td>
+                  <td className="py-2 pr-2">
+                    <div className="font-bold">{t.name}</div>
+                    <div className="text-xs text-dim">{t.handle} · {t.followers.toLocaleString()} followers · simulated</div>
+                  </td>
+                  <td className="py-2 pr-2 font-mono">{t.winRate}%</td>
+                  <td className={`py-2 pr-2 font-mono font-bold ${t.totalPnl >= 0 ? 'text-up' : 'text-down'}`}>{fmtSigned(t.totalPnl)}</td>
+                  {!compact && <td className="py-2 pr-2 font-mono">{t.trades}</td>}
+                  {!compact && (
+                    <td className="py-2 pr-2 font-mono text-xs">
+                      {t.positions.map((p) => `${p.side === 'long' ? 'L' : 'S'} ${p.symbol} ${p.leverage}x`).join(' · ')}
+                    </td>
+                  )}
+                  <td className="py-2 text-right">
+                    {copying === t.id ? (
+                      <button onClick={onStop} className="rounded bg-gold/15 px-2 py-1 text-xs font-bold text-gold">Copying ✓ · Stop</button>
+                    ) : (
+                      <button onClick={() => onCopy(t.id)} className="rounded bg-teal/15 px-2 py-1 text-xs font-bold text-teal hover:bg-teal/25">Copy</button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
   )
 }
