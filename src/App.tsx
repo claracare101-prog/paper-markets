@@ -21,6 +21,7 @@ import { loadAnchors, recordAnchor, type AnchorRecord } from './lib/anchors'
 import { fetchJupiterMarkets, type JupiterMarket } from './lib/jupiter'
 import { liqPrice, loadAccount, openFee, resetAccount, saveAccount, uid, unrealizedPnl, type AccountState, type Position, type Side } from './lib/store'
 import { accountRisk, formatHolding, positionRisk } from './lib/risk'
+import { buildSprintShareText, copyTextToClipboard, downloadShareCard, type ShareResult } from './lib/share'
 import {
   emptyTournamentState,
   formatCountdown,
@@ -132,6 +133,49 @@ function Panel({ title, right, children }: { title: string; right?: React.ReactN
       </header>
       <div className="p-3">{children}</div>
     </section>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Share result — copies the sprint result text (built only from this
+// browser's real paper trades) and downloads a simple PNG result card.
+// No prize is claimed anywhere: play money only.
+// ---------------------------------------------------------------------------
+function ShareButtons({ share }: { share: ShareResult | null }) {
+  const [copied, setCopied] = useState(false)
+  const [saved, setSaved] = useState(false)
+  if (!share) return null
+  const onCopy = async () => {
+    const ok = await copyTextToClipboard(buildSprintShareText(share))
+    if (ok) {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 2500)
+    } else {
+      setCopied(false)
+    }
+  }
+  const onCard = () => {
+    downloadShareCard(share)
+    setSaved(true)
+    window.setTimeout(() => setSaved(false), 2500)
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <button
+        onClick={onCopy}
+        title="Copy your sprint result as text — sprint, PnL%, closed trades, win rate, rank"
+        className="rounded border border-teal/60 bg-teal/10 px-3 py-1.5 text-xs font-bold text-teal hover:bg-teal/20"
+      >
+        {copied ? 'Copied ✓' : 'Share result'}
+      </button>
+      <button
+        onClick={onCard}
+        title="Download a simple PNG card with your sprint result"
+        className="rounded border border-line2 px-3 py-1.5 text-xs font-bold text-mut hover:text-txt"
+      >
+        {saved ? 'Card saved ✓' : 'Download card (.png)'}
+      </button>
+    </div>
   )
 }
 
@@ -601,6 +645,22 @@ function PaperApp() {
   // Risk dashboard figures — computed from this paper account's real trades.
   const risk = useMemo(() => accountRisk(account, equity), [account, equity])
 
+  // Shareable sprint result — same real numbers, no prize claim anywhere.
+  const shareResult = useMemo<ShareResult | null>(() => {
+    if (!mySprintEntry) return null
+    return {
+      sprintNumber: sprint.number,
+      sprintLabel: sprintLabel(sprint),
+      traderLabel,
+      pnlPct: mySprintEntry.pnlPct,
+      closedTrades: mySprintEntry.closedTrades,
+      wins: mySprintEntry.wins,
+      winRatePct: risk.winRatePct,
+      rank: mySprintRank,
+      totalTraders: tournament.entries.length,
+    }
+  }, [sprint, mySprintEntry, traderLabel, risk.winRatePct, mySprintRank, tournament.entries.length])
+
   const navBtn = (v: View, label: string) => (
     <button
       key={v}
@@ -813,7 +873,7 @@ function PaperApp() {
                       <thead>
                         <tr className="text-[11px] uppercase tracking-wide text-dim">
                           <th className="py-1 pr-2">Market</th><th className="py-1 pr-2">Side</th><th className="py-1 pr-2">Entry</th><th className="py-1 pr-2">Mark</th>
-                          <th className="py-1 pr-2">Lev</th><th className="py-1 pr-2">Margin</th><th className="py-1 pr-2">uPnL</th><th className="py-1 pr-2">ROE</th><th className="py-1 pr-2">Liq. price</th><th className="py-1 pr-2">Liq. dist.</th><th />
+                          <th className="py-1 pr-2">Lev</th><th className="py-1 pr-2">Margin</th><th className="py-1 pr-2">uPnL</th><th className="py-1 pr-2">ROE</th><th className="py-1 pr-2">Liq. price</th><th className="py-1 pr-2" title="Distance from the mark price to your liquidation price, as % of the mark. Under 5% is the danger zone — the position is close to auto-liquidation.">Liq. dist. ⓘ</th><th />
                         </tr>
                       </thead>
                       <tbody>
@@ -833,7 +893,9 @@ function PaperApp() {
                               <td className={`py-2 pr-2 font-bold ${pnl >= 0 ? 'text-up' : 'text-down'}`}>{fmtSigned(pnl)}</td>
                               <td className={`py-2 pr-2 font-bold ${roe >= 0 ? 'text-up' : 'text-down'}`}>{roe >= 0 ? '+' : ''}{roe.toFixed(1)}%</td>
                               <td className="py-2 pr-2 text-down">${fmtPrice(pos.symbol, liqPrice(pos.entry, pos.side, pos.leverage))}</td>
-                              <td className={`py-2 pr-2 font-bold ${pr === null ? 'text-mut' : pr.liqDistancePct < 5 ? 'text-down' : pr.liqDistancePct < 20 ? 'text-gold' : 'text-up'}`}>
+                              <td
+                                title="Distance from the mark price to your liquidation price, as % of the mark. Under 5% is the danger zone — the position is close to auto-liquidation."
+                                className={`cursor-help py-2 pr-2 font-bold ${pr === null ? 'text-mut' : pr.liqDistancePct < 5 ? 'text-down' : pr.liqDistancePct < 20 ? 'text-gold' : 'text-up'}`}>
                                 {pr === null ? '—' : `${pr.liqDistancePct.toFixed(1)}%`}
                               </td>
                               <td className="py-2 text-right">
@@ -848,7 +910,7 @@ function PaperApp() {
                 )}
               </Panel>
 
-              <RiskPanel risk={risk} />
+              <RiskPanel risk={risk} share={shareResult} />
 
               <Panel title="Trade history">
                 {account.trades.length === 0 ? (
@@ -932,6 +994,7 @@ function PaperApp() {
             sprint={sprint}
             nowMs={nowMs}
             traderId={traderId}
+            share={shareResult}
             onTrade={() => setView('terminal')}
           />
         )}
@@ -970,7 +1033,7 @@ function PaperApp() {
 
         {view === 'journal' && (
           <div className="space-y-3">
-            <RiskPanel risk={risk} />
+            <RiskPanel risk={risk} share={shareResult} />
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_360px]">
             <Panel title={`Trade journal — ${account.trades.length} entries`}>
               {account.trades.length === 0 ? (
@@ -1075,10 +1138,10 @@ function PaperApp() {
 // curve at closed-trade points, so it is a lower bound on the true
 // drawdown — intra-trade swings between closes are not in the curve.
 // ---------------------------------------------------------------------------
-function RiskPanel({ risk }: { risk: import('./lib/risk').AccountRisk }) {
-  const stat = (label: string, value: React.ReactNode, sub?: string) => (
-    <div className="rounded border border-line bg-panel2 px-3 py-2">
-      <div className="text-[11px] uppercase tracking-wide text-dim">{label}</div>
+function RiskPanel({ risk, share }: { risk: import('./lib/risk').AccountRisk; share: ShareResult | null }) {
+  const stat = (label: string, value: React.ReactNode, sub?: string, tip?: string) => (
+    <div className="rounded border border-line bg-panel2 px-3 py-2" title={tip}>
+      <div className="cursor-help text-[11px] uppercase tracking-wide text-dim">{label}{tip ? ' ⓘ' : ''}</div>
       <div className="font-mono text-base font-bold">{value}</div>
       {sub && <div className="text-[11px] text-dim">{sub}</div>}
     </div>
@@ -1086,26 +1149,30 @@ function RiskPanel({ risk }: { risk: import('./lib/risk').AccountRisk }) {
   return (
     <Panel title="Risk dashboard — your paper account" right={<span className="text-[11px] normal-case text-dim">from your real paper trades only</span>}>
       {risk.closedCount === 0 ? (
-        <p className="text-sm text-mut">
-          No closed trades yet — win rate, drawdown, holding time and profit factor appear after your first close.
-          Open positions already show their liquidation distance in the table above.
-        </p>
+        <>
+          <p className="text-sm text-mut">
+            No closed trades yet — win rate, drawdown, holding time and profit factor appear after your first close.
+            Open positions already show their liquidation distance in the table above.
+          </p>
+          <div className="mt-3"><ShareButtons share={share} /></div>
+        </>
       ) : (
         <>
           <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
-            {stat('Win rate', `${risk.winRatePct.toFixed(0)}%`, `${risk.wins}W / ${risk.losses}L of ${risk.closedCount} closed`)}
-            {stat('Max drawdown', <span className="text-down">-{risk.maxDrawdownPct.toFixed(2)}%</span>, `${fmtUsd(risk.maxDrawdownUsd)} from peak`)}
-            {stat('Avg holding', formatHolding(risk.avgHoldingMs), `${risk.pairsCount} paired trades`)}
-            {stat('Profit factor', risk.profitFactor === null ? '—' : risk.profitFactor.toFixed(2), risk.profitFactor === null ? 'no losing trades yet' : 'gross wins / gross losses')}
-            {stat('Avg win', risk.avgWin === null ? '—' : fmtUsd(risk.avgWin))}
-            {stat('Avg loss', risk.avgLoss === null ? '—' : fmtUsd(risk.avgLoss))}
-            {stat('Largest win', risk.largestWin === null ? '—' : <span className="text-up">{fmtUsd(risk.largestWin)}</span>)}
-            {stat('Largest loss', risk.largestLoss === null ? '—' : <span className="text-down">{fmtUsd(risk.largestLoss)}</span>)}
+            {stat('Win rate', `${risk.winRatePct.toFixed(0)}%`, `${risk.wins}W / ${risk.losses}L of ${risk.closedCount} closed`, 'Share of your closed trades that ended in profit, after fees. A trade counts as a win only if its net PnL — after the 0.06% close fee — is positive.')}
+            {stat('Max drawdown', <span className="text-down">-{risk.maxDrawdownPct.toFixed(2)}%</span>, `${fmtUsd(risk.maxDrawdownUsd)} from peak`, 'Largest peak-to-trough fall of your equity curve, in % of the peak. Measured at closed-trade points only — a lower bound, since swings inside open positions are not in the curve.')}
+            {stat('Avg holding', formatHolding(risk.avgHoldingMs), `${risk.pairsCount} paired trades`, 'Average time a position stayed open. Each close is paired with the earliest unmatched open of the same symbol, side and leverage (FIFO); unmatched closes are excluded, not invented.')}
+            {stat('Profit factor', risk.profitFactor === null ? '—' : risk.profitFactor.toFixed(2), risk.profitFactor === null ? 'no losing trades yet' : 'gross wins / gross losses', 'Gross wins divided by gross losses. Above 1.00 means your winning trades outweigh your losing ones. Shown as — until you have at least one losing trade.')}
+            {stat('Avg win', risk.avgWin === null ? '—' : fmtUsd(risk.avgWin), undefined, 'Average net PnL of your winning closed trades, after fees.')}
+            {stat('Avg loss', risk.avgLoss === null ? '—' : fmtUsd(risk.avgLoss), undefined, 'Average net PnL of your losing closed trades, after fees (a negative number).')}
+            {stat('Largest win', risk.largestWin === null ? '—' : <span className="text-up">{fmtUsd(risk.largestWin)}</span>, undefined, 'Best single closed trade, net of fees.')}
+            {stat('Largest loss', risk.largestLoss === null ? '—' : <span className="text-down">{fmtUsd(risk.largestLoss)}</span>, undefined, 'Worst single closed trade, net of fees.')}
           </div>
           <p className="mt-2 text-[11px] leading-relaxed text-dim">
             Realized PnL {fmtSigned(risk.realizedPnlNet)} after fees · total fees paid {fmtUsd(risk.totalFeesPaid)} ·
             max drawdown is measured at closed-trade points (a lower bound — swings inside open trades are not in the curve).
           </p>
+          <div className="mt-3"><ShareButtons share={share} /></div>
         </>
       )}
     </Panel>
@@ -1115,11 +1182,12 @@ function RiskPanel({ risk }: { risk: import('./lib/risk').AccountRisk }) {
 // ---------------------------------------------------------------------------
 // Tournament view — Weekly Sprint board, countdown, past winners.
 // ---------------------------------------------------------------------------
-function TournamentView({ tournament, sprint, nowMs, traderId, onTrade }: {
+function TournamentView({ tournament, sprint, nowMs, traderId, share, onTrade }: {
   tournament: TournamentState
   sprint: import('./lib/tournament').SprintWindow
   nowMs: number
   traderId: string
+  share: ShareResult | null
   onTrade: () => void
 }) {
   const entries = tournament.entries
@@ -1142,11 +1210,14 @@ function TournamentView({ tournament, sprint, nowMs, traderId, onTrade }: {
           </p>
         )}
         {myEntry ? (
-          <p className="mt-2 text-sm">
-            You rank <b className="text-gold">#{myIdx + 1}</b> of {entries.length} with{' '}
-            <span className={`font-mono font-bold ${myEntry.pnlPct >= 0 ? 'text-up' : 'text-down'}`}>{myEntry.pnlPct >= 0 ? '+' : ''}{myEntry.pnlPct.toFixed(2)}%</span>
-            {' '}· {myEntry.closedTrades} closed trades · {myEntry.wins} wins.
-          </p>
+          <>
+            <p className="mt-2 text-sm">
+              You rank <b className="text-gold">#{myIdx + 1}</b> of {entries.length} with{' '}
+              <span className={`font-mono font-bold ${myEntry.pnlPct >= 0 ? 'text-up' : 'text-down'}`}>{myEntry.pnlPct >= 0 ? '+' : ''}{myEntry.pnlPct.toFixed(2)}%</span>
+              {' '}· {myEntry.closedTrades} closed trades · {myEntry.wins} wins.
+            </p>
+            <div className="mt-3"><ShareButtons share={share} /></div>
+          </>
         ) : (
           <p className="mt-2 text-sm text-mut">You are not on the board yet — open a position in the Terminal and your sprint entry appears automatically.</p>
         )}

@@ -114,12 +114,26 @@ as memo transactions — without anyone spending a cent.
 ```bash
 npm install
 npm run dev      # local dev server, http://localhost:5173
-npm test         # 66 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk
+npm test         # 70 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share
 npm run build    # production static build in dist/
 npm run preview  # serve the production build locally
 ```
 
 Deploy the contents of `dist/` to any static host (e.g. GitHub Pages).
+
+## Contributing
+
+```bash
+npm install
+npm test         # unit tests — must pass before any change lands (70 tests, vitest)
+npm run build    # typecheck (tsc) + production build; must be clean
+```
+
+Notes for contributors:
+
+- Prices come from CoinGecko first, CoinPaprika second, and a build-time snapshot last (`scripts/fetch-snapshot.mjs` runs as `prebuild`). The chart must never show a bare error state — cached data is labelled honestly instead.
+- Every number in the tournament board, risk dashboard and share card is computed from the paper trades that actually happened in the app. Never seed, fake or hard-code a result, and never promise a prize — play money only.
+- The GitHub Actions workflow in `.github/workflows/ci.yml` runs `npm ci`, `npm run build` and `npm test` on every push to `main`. (It cannot be pushed from this VM's token — the token has no `workflow` scope — so until that is fixed in the web UI, run `npm test` + `npm run build` locally before pushing.)
 
 ## Architecture
 
@@ -135,6 +149,7 @@ src/
     leaderboard.ts    Wallet-keyed real board (localStorage)
     tournament.ts     Weekly Sprint: deterministic 7-day windows, local board
     risk.ts           Position + account risk from real paper trades (pure fns)
+    share.ts          Sprint result text + PNG share card (real trades only)
     anchors.ts        Anchored journal records (tx sig + explorer link)
     store.ts          Paper-account state, localStorage, perp math
     resolution.ts     Deterministic prediction-market resolution (pure fns)
