@@ -14,7 +14,7 @@ import { PhantomWalletAdapter } from '@solana/wallet-adapter-wallets'
 import { clusterApiUrl, Connection, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js'
 import { MARKETS, STARTING_BALANCE, TAKER_FEE_RATE, fmtPrice, fmtSigned, fmtUsd } from './lib/markets'
 import { fetchCandles, fetchLivePrices, loadSnapshot, type Candle, type PriceMap, type PriceSource } from './lib/prices'
-import { payoutPerShare, resolveMarket, seedPredMarkets, type PredMarketState, type PredOutcome } from './lib/resolution'
+import { payoutPerShare, resolveMarket, seedPredMarkets, selectResolutionPrice, type PredMarketState, type PredOutcome } from './lib/resolution'
 import { COPY_TRADERS } from './lib/copyTraders'
 import { loadBoard, recordBoardEntry, shortWallet, type BoardEntry } from './lib/leaderboard'
 import { loadAnchors, recordAnchor, type AnchorRecord } from './lib/anchors'
@@ -482,17 +482,22 @@ function PaperApp() {
       saveAccount(next)
       return next
     })
-    // Prediction-market resolution (deterministic — see lib/resolution.ts)
+    // Prediction-market resolution (deterministic — see lib/resolution.ts).
+    // Resolution price: fresh on-chain Pyth first, CoinGecko fallback.
     setPredMarkets((prevMarkets) => {
       let changed = false
       const now = Date.now()
       const nextMarkets = prevMarkets.map((m) => {
         if (m.status !== 'open' || now < m.expiryMs) return m
-        const live = prices[m.symbol]?.price
-        if (live === undefined) return { ...m, status: 'pending' as const }
-        const outcome = resolveMarket(m, live)
+        const pythQuote = pyth?.[m.symbol]
+        const selected = selectResolutionPrice(
+          pythQuote ? { price: pythQuote.price, ageSec: Math.max(0, Math.floor(now / 1000) - pythQuote.publishTime) } : null,
+          prices[m.symbol]?.price ?? null,
+        )
+        if (!selected) return { ...m, status: 'pending' as const }
+        const outcome = resolveMarket(m, selected.price)
         changed = true
-        return { ...m, status: 'resolved' as const, outcome, resolvedPrice: live, resolvedAtMs: now }
+        return { ...m, status: 'resolved' as const, outcome, resolvedPrice: selected.price, resolvedSource: selected.source, resolvedAtMs: now }
       })
       if (!changed) return prevMarkets
       // Credit payouts for resolved markets
@@ -514,7 +519,7 @@ function PaperApp() {
       return nextMarkets
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prices])
+  }, [prices, pyth])
 
   // --- Margin-call alerts: on every price tick, check each open
   // position's liquidation distance against the user's threshold.
@@ -1046,7 +1051,7 @@ function PaperApp() {
                       Pyth Network pull-oracle feeds, read straight from their accounts on Solana mainnet (program <span className="font-mono">rec5EKMG…LtFJ</span>) — via a public mainnet RPC (PublicNode first, the official endpoint as fallback), no API key, no wallet, no signing.
                       Each price carries its confidence interval and publish time; the divergence column compares it with our paper spot.
                       BONK&apos;s feed has no live updater, so it shows STALE with its last publish time instead of a fresh-looking number.
-                      Prediction markets still resolve on the CoinGecko rule in <span className="font-mono">src/lib/resolution.ts</span> — Pyth is an independent on-chain witness, not the resolver.
+                      Prediction markets resolve on the Pyth price first (see <span className="font-mono">src/lib/resolution.ts</span>) — this panel is the resolver's source, not just a witness. A stale feed never resolves a market: it falls back to CoinGecko.
                     </p>
                   </>
                 )}
@@ -1406,7 +1411,7 @@ function PaperApp() {
             <ol className="list-decimal space-y-2 pl-5 text-sm leading-relaxed text-mut">
               <li><b className="text-txt">You start with $10,000 play USDC.</b> It is not real money and never leaves your browser — everything is stored in localStorage.</li>
               <li><b className="text-txt">Perps:</b> go long or short SOL, BTC, ETH, JUP or BONK with 1–20x leverage. Prices and candles are live from CoinGecko. PnL, ROE and liquidation prices update on every tick; hit liquidation and the position closes automatically.</li>
-              <li><b className="text-txt">Predictions:</b> buy YES or NO shares on price targets. A share costs its probability (e.g. $0.42) and pays $1 if you are right. At expiry the market resolves itself against the live CoinGecko price — YES wins if the price is above target. No committee: the rule is one pure function in <span className="font-mono text-xs">src/lib/resolution.ts</span>. The Pyth panel below shows the same prices read on-chain as an independent check.</li>
+              <li><b className="text-txt">Predictions:</b> buy YES or NO shares on price targets. A share costs its probability (e.g. $0.42) and pays $1 if you are right. At expiry the market resolves itself against the live on-chain Pyth price — YES wins if the price is above target (CoinGecko fallback only if the Pyth feed is stale or missing). No committee: the rule is one pure function in <span className="font-mono text-xs">src/lib/resolution.ts</span>. The Pyth panel below shows the same prices read on-chain — it is the resolver's source, not just a check.</li>
               <li><b className="text-txt">Copy trading:</b> mirror a simulated trader&apos;s open positions, scaled to your balance (they are labelled demo personas — the real board is keyed by wallet address). Your own account is ranked on the real board when a wallet is connected.</li>
               <li><b className="text-txt">Real perps, read live:</b> the panel under the chart shows Jupiter Perpetuals&apos; live mainnet prices, volume and long/short utilization — a real on-chain Solana perps venue, read-only. The spread column benchmarks our paper spot against the real perp price.</li>
               <li><b className="text-txt">Pyth oracle, read on-chain:</b> the panel under the Jupiter panel reads Pyth&apos;s live price-feed accounts straight from Solana mainnet (no API, no key) — price, confidence interval and publish time per market, with the divergence from our paper spot. BONK&apos;s feed has no live updater, so it shows STALE honestly instead of a fresh-looking number.</li>
@@ -1707,7 +1712,7 @@ function PredictionsView({ markets, prices, bets, amounts, setAmounts, onBuy, ba
       <Panel title="Price-target prediction markets">
         <p className="text-sm leading-relaxed text-mut">
           Yes/No markets on where prices land. A share costs its implied probability and pays <b className="text-txt">$1.00</b> if it wins.
-          At expiry each market resolves automatically against the live CoinGecko price — YES wins if the price is above the target.
+          At expiry each market resolves automatically against the live on-chain Pyth price — YES wins if the price is above the target. If the Pyth feed is stale or missing at expiry, it falls back to the live CoinGecko price; if neither is available the market stays pending.
           Resolution is deterministic: one pure function, <span className="font-mono text-xs">resolveMarket()</span> in <span className="font-mono text-xs">src/lib/resolution.ts</span>.
           Your balance: <b className="font-mono text-txt">{fmtUsd(balance)}</b>
         </p>
@@ -1740,7 +1745,8 @@ function PredictionsView({ markets, prices, bets, amounts, setAmounts, onBuy, ba
               {m.status === 'resolved' && (
                 <p className="mb-2 rounded bg-panel2 px-2 py-1.5 text-xs text-mut">
                   Resolved {m.outcome} at ${m.resolvedPrice !== undefined ? fmtPrice(m.symbol, m.resolvedPrice) : '—'}
-                  {m.resolvedPrice !== undefined && m.target !== undefined && ` (target $${fmtPrice(m.symbol, m.target)})`} — payouts credited to your balance.
+                  {m.resolvedPrice !== undefined && m.target !== undefined && ` (target $${fmtPrice(m.symbol, m.target)})`}
+                  {m.resolvedSource === 'pyth' ? ' — via Pyth on-chain' : m.resolvedSource === 'coingecko' ? ' — via CoinGecko (Pyth feed stale or missing)' : ''} — payouts credited to your balance.
                 </p>
               )}
               <div className="mb-2 h-2 overflow-hidden rounded bg-panel2">

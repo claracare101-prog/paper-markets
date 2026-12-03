@@ -82,10 +82,17 @@ as memo transactions — without anyone spending a cent.
 - **Prediction markets** — 6 pre-seeded Yes/No price-target markets
   (e.g. "SOL above $75 by Fri Dec 4?", "BTC above $62,000 by Tue Dec 8?").
   Shares cost their implied probability and pay $1.00 if they win. At
-  expiry each market **resolves itself against the live CoinGecko price**
-  — YES wins iff price is above target. The rule is one deterministic pure
-  function, `resolveMarket()` in `src/lib/resolution.ts` (commented, no
-  oracle, no admin override). Payouts are credited automatically.
+  expiry each market **resolves itself against the live on-chain Pyth
+  price** — YES wins iff price is above target. If the Pyth feed is stale
+  or missing at expiry it falls back to the live CoinGecko price; if
+  neither is available the market stays pending. The rule is one
+  deterministic pure function, `resolveMarket()` in `src/lib/resolution.ts`
+  (commented, no oracle, no admin override), plus the pure price picker
+  `selectResolutionPrice()` (Pyth-first, same 120 s freshness rule as the
+  Pyth panel). The seeded targets sit 9–20% from live prices while the
+  Pyth-vs-CoinGecko gap is ~0.05%, so the source choice cannot flip any
+  seeded outcome. Payouts are credited automatically, and each resolved
+  market shows which source resolved it.
 - **Copy trading / leaderboard** — the real board is keyed by wallet
   address: connect a wallet and trade, and your paper account takes its
   rank (`src/lib/leaderboard.ts`). Below it, 8 seeded personas are kept
@@ -142,7 +149,7 @@ as memo transactions — without anyone spending a cent.
 ```bash
 npm install
 npm run dev      # local dev server, http://localhost:5173
-npm test         # 108 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share, alerts, pyth oracle, velocity perp market
+npm test         # 116 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share, alerts, pyth oracle, velocity perp market
 npm run build    # production static build in dist/
 npm run preview  # serve the production build locally
 ```
