@@ -21,6 +21,20 @@ import { loadAnchors, recordAnchor, type AnchorRecord } from './lib/anchors'
 import { fetchJupiterMarkets, type JupiterMarket } from './lib/jupiter'
 import { liqPrice, loadAccount, openFee, resetAccount, saveAccount, uid, unrealizedPnl, type AccountState, type Position, type Side } from './lib/store'
 import { accountRisk, formatHolding, positionRisk } from './lib/risk'
+import {
+  clampThreshold,
+  formatAlert,
+  loadAlertHistory,
+  loadAlertThreshold,
+  newMarginCallAlerts,
+  positionHealth,
+  pruneFiredIds,
+  recordAlerts,
+  saveAlertHistory,
+  saveAlertThreshold,
+  type MarginCallAlert,
+  type PositionDistance,
+} from './lib/alerts'
 import { buildSprintShareText, copyTextToClipboard, downloadShareCard, type ShareResult } from './lib/share'
 import {
   emptyTournamentState,
@@ -209,6 +223,14 @@ function PaperApp() {
   const [jup, setJup] = useState<Record<string, JupiterMarket> | null>(null)
   const [jupError, setJupError] = useState(false)
   const [anchors, setAnchors] = useState<AnchorRecord[]>(loadAnchors)
+  // Margin-call alerts — the app's ONE alert system (src/lib/alerts.ts).
+  // Threshold is user-settable (default 10%); history persists in
+  // localStorage. firedRef remembers which positions already alerted for
+  // the current dip, so a position below threshold never spams an alert
+  // on every 5s price tick.
+  const [alertThreshold, setAlertThreshold] = useState<number>(loadAlertThreshold)
+  const [alertHistory, setAlertHistory] = useState<MarginCallAlert[]>(loadAlertHistory)
+  const firedAlertRef = useRef<Set<string>>(new Set())
   // Weekly Sprint tournament (localStorage only — traders of this browser).
   // Loaded once; rolls over to the next sprint automatically when the
   // window ends, archiving the previous sprint's winner.
@@ -430,6 +452,36 @@ function PaperApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prices])
 
+  // --- Margin-call alerts: on every price tick, check each open
+  // position's liquidation distance against the user's threshold.
+  // Fires once per dip per position; recorded in alert history.
+  useEffect(() => {
+    if (!prices) return
+    const distances: PositionDistance[] = []
+    for (const pos of account.positions) {
+      const mark = prices[pos.symbol]?.price
+      if (mark === undefined) continue
+      distances.push({
+        positionId: pos.id,
+        symbol: pos.symbol,
+        side: pos.side,
+        leverage: pos.leverage,
+        liqDistancePct: positionRisk(pos, mark).liqDistancePct,
+      })
+    }
+    firedAlertRef.current = pruneFiredIds(firedAlertRef.current, distances, alertThreshold)
+    const fresh = newMarginCallAlerts(distances, alertThreshold, firedAlertRef.current)
+    if (fresh.length === 0) return
+    for (const a of fresh) firedAlertRef.current.add(a.positionId)
+    setAlertHistory((prev) => {
+      const next = recordAlerts(prev, fresh)
+      saveAlertHistory(next)
+      return next
+    })
+    showToast(`⚠ Margin call: ${fresh.map(formatAlert).join(' · ')}`, 'err')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prices, account.positions, alertThreshold])
+
   // --- Perp order -----------------------------------------------------------
   const placeOrder = () => {
     const mark = markPrice(symbol)
@@ -644,6 +696,25 @@ function PaperApp() {
 
   // Risk dashboard figures — computed from this paper account's real trades.
   const risk = useMemo(() => accountRisk(account, equity), [account, equity])
+
+  // Positions currently below the margin-call threshold (live, for the
+  // banner + the red badge on the position row).
+  const activeMarginCalls = useMemo(() => {
+    const out: { pos: Position; liqDistancePct: number }[] = []
+    for (const pos of account.positions) {
+      const mark = markPrice(pos.symbol)
+      if (mark === null) continue
+      const d = positionRisk(pos, mark).liqDistancePct
+      if (d < alertThreshold) out.push({ pos, liqDistancePct: d })
+    }
+    return out
+  }, [account.positions, markPrice, alertThreshold])
+
+  const onAlertThresholdChange = (raw: string) => {
+    const next = clampThreshold(Number(raw))
+    setAlertThreshold(next)
+    saveAlertThreshold(next)
+  }
 
   // Shareable sprint result — same real numbers, no prize claim anywhere.
   const shareResult = useMemo<ShareResult | null>(() => {
@@ -864,6 +935,13 @@ function PaperApp() {
                 )}
               </Panel>
 
+              {activeMarginCalls.length > 0 && (
+                <div className="rounded border border-down/60 bg-down/15 px-3 py-2 text-sm font-bold text-down" role="alert">
+                  ⚠ MARGIN CALL — {activeMarginCalls.length} position{activeMarginCalls.length > 1 ? 's are' : ' is'} within {alertThreshold}% of liquidation:{' '}
+                  {activeMarginCalls.map(({ pos, liqDistancePct }) => `${pos.symbol} ${pos.side.toUpperCase()} ${pos.leverage}x at ${liqDistancePct.toFixed(1)}%`).join(' · ')}.
+                  {' '}Close or reduce the position before it auto-liquidates — see the alert history below.
+                </div>
+              )}
               <Panel title={`Positions (${account.positions.length})`} right={<span className="text-xs text-mut">Unrealized PnL <span className={`font-mono font-bold ${totalUnrealized >= 0 ? 'text-up' : 'text-down'}`}>{fmtSigned(totalUnrealized)}</span></span>}>
                 {account.positions.length === 0 ? (
                   <p className="text-sm text-mut">No open positions. Pick a side on the right and place your first paper trade — it takes ten seconds.</p>
@@ -873,7 +951,7 @@ function PaperApp() {
                       <thead>
                         <tr className="text-[11px] uppercase tracking-wide text-dim">
                           <th className="py-1 pr-2">Market</th><th className="py-1 pr-2">Side</th><th className="py-1 pr-2">Entry</th><th className="py-1 pr-2">Mark</th>
-                          <th className="py-1 pr-2">Lev</th><th className="py-1 pr-2">Margin</th><th className="py-1 pr-2">uPnL</th><th className="py-1 pr-2">ROE</th><th className="py-1 pr-2">Liq. price</th><th className="py-1 pr-2" title="Distance from the mark price to your liquidation price, as % of the mark. Under 5% is the danger zone — the position is close to auto-liquidation.">Liq. dist. ⓘ</th><th />
+                          <th className="py-1 pr-2">Lev</th><th className="py-1 pr-2">Margin</th><th className="py-1 pr-2">uPnL</th><th className="py-1 pr-2">ROE</th><th className="py-1 pr-2">Liq. price</th><th className="py-1 pr-2" title="Distance from the mark price to your liquidation price, as % of the mark. Under 5% is the danger zone — the position is close to auto-liquidation.">Liq. dist. ⓘ</th><th className="py-1 pr-2" title="Position health from liquidation distance — same bands as the Liq. dist. colours: HEALTHY at 20% or more, AT RISK at 5–20%, CRITICAL under 5%.">Health ⓘ</th><th />
                         </tr>
                       </thead>
                       <tbody>
@@ -882,9 +960,11 @@ function PaperApp() {
                           const pnl = mark === null ? 0 : unrealizedPnl(pos, mark)
                           const roe = (pnl / pos.margin) * 100
                           const pr = mark === null ? null : positionRisk(pos, mark)
+                          const health = pr === null ? null : positionHealth(pr.liqDistancePct)
+                          const isMarginCallNow = pr !== null && pr.liqDistancePct < alertThreshold
                           return (
-                            <tr key={pos.id} className="border-t border-line font-mono text-[13px]">
-                              <td className="py-2 pr-2 font-sans font-bold">{pos.symbol}{pos.copiedFrom ? <span className="ml-1 text-[10px] font-semibold text-gold">via {pos.copiedFrom}</span> : ''}</td>
+                            <tr key={pos.id} className={`border-t border-line font-mono text-[13px] ${isMarginCallNow ? 'bg-down/10' : ''}`}>
+                              <td className="py-2 pr-2 font-sans font-bold">{pos.symbol}{pos.copiedFrom ? <span className="ml-1 text-[10px] font-semibold text-gold">via {pos.copiedFrom}</span> : ''}{isMarginCallNow && <span className="ml-1 rounded bg-down px-1.5 py-0.5 text-[10px] font-extrabold text-white">⚠ MARGIN CALL</span>}</td>
                               <td className="py-2 pr-2"><Pill tone={pos.side === 'long' ? 'up' : 'down'}>{pos.side.toUpperCase()}</Pill></td>
                               <td className="py-2 pr-2">${fmtPrice(pos.symbol, pos.entry)}</td>
                               <td className="py-2 pr-2">${mark === null ? '—' : fmtPrice(pos.symbol, mark)}</td>
@@ -898,6 +978,11 @@ function PaperApp() {
                                 className={`cursor-help py-2 pr-2 font-bold ${pr === null ? 'text-mut' : pr.liqDistancePct < 5 ? 'text-down' : pr.liqDistancePct < 20 ? 'text-gold' : 'text-up'}`}>
                                 {pr === null ? '—' : `${pr.liqDistancePct.toFixed(1)}%`}
                               </td>
+                              <td
+                                title="Position health from liquidation distance — same bands as the Liq. dist. colours: HEALTHY at 20% or more, AT RISK at 5–20%, CRITICAL under 5%."
+                                className="cursor-help py-2 pr-2 font-sans">
+                                {health === null ? '—' : <Pill tone={health === 'HEALTHY' ? 'up' : health === 'AT RISK' ? 'gold' : 'down'}>{health}</Pill>}
+                              </td>
                               <td className="py-2 text-right">
                                 <button onClick={() => closePosition(pos)} className="rounded bg-down/15 px-2 py-1 text-xs font-bold text-down hover:bg-down/25">Close</button>
                               </td>
@@ -906,6 +991,47 @@ function PaperApp() {
                         })}
                       </tbody>
                     </table>
+                  </div>
+                )}
+              </Panel>
+
+              <Panel title="Margin-call alerts" right={<span className="text-[11px] normal-case text-dim">{alertHistory.length} recorded</span>}>
+                <div className="mb-2 flex flex-wrap items-center gap-2 text-sm">
+                  <label htmlFor="alert-threshold" className="text-mut" title="An alert fires when a position's liquidation distance falls below this %. Default 10%. Each position alerts once per dip — it only re-fires after recovering above the threshold.">
+                    Alert me when liq. distance falls below ⓘ
+                  </label>
+                  <input
+                    id="alert-threshold"
+                    type="number"
+                    min={1}
+                    max={50}
+                    step={1}
+                    value={alertThreshold}
+                    onChange={(e) => onAlertThresholdChange(e.target.value)}
+                    className="w-16 rounded border border-line2 bg-panel2 px-2 py-1 font-mono text-sm font-bold"
+                  />
+                  <span className="font-bold">%</span>
+                  <span className="text-xs text-dim">(1–50%, default 10% — one alert per position per dip)</span>
+                  {alertHistory.length > 0 && (
+                    <button
+                      onClick={() => { setAlertHistory([]); saveAlertHistory([]); showToast('Alert history cleared.') }}
+                      className="ml-auto rounded border border-line2 px-2 py-1 text-xs font-semibold text-mut hover:text-txt"
+                    >
+                      Clear history
+                    </button>
+                  )}
+                </div>
+                {alertHistory.length === 0 ? (
+                  <p className="text-sm text-mut">No margin-call alerts yet. An alert fires automatically when a position&apos;s liquidation distance falls below your threshold — it shows here, as a red banner above Positions, and as a badge on the position row.</p>
+                ) : (
+                  <div className="max-h-40 space-y-1 overflow-y-auto text-sm">
+                    {alertHistory.map((a) => (
+                      <div key={a.id} className="flex flex-wrap items-center gap-2 rounded border border-down/30 bg-down/5 px-2 py-1.5">
+                        <span className="font-bold text-down">⚠ MARGIN CALL</span>
+                        <span className="font-mono">{formatAlert(a)}</span>
+                        <span className="ml-auto text-xs text-dim">{new Date(a.at).toLocaleString()}</span>
+                      </div>
+                    ))}
                   </div>
                 )}
               </Panel>
@@ -1124,6 +1250,7 @@ function PaperApp() {
               <li><b className="text-txt">On-chain footprint (optional):</b> connect Phantom on devnet and anchor your trade journal — a memo transaction carrying only the SHA-256 hash of your journal. No real funds, ever. It needs a little devnet SOL in the wallet (free from faucet.solana.com — it works from a phone browser).</li>
               <li><b className="text-txt">Weekly Sprint tournament:</b> a 7-day paper-trading sprint (Mon–Mon UTC). Every trader in this browser joins automatically, guest or wallet, ranked by PnL% since the sprint started; the winner (best PnL% with at least one closed trade) is announced when the sprint ends. Play money only — there is no real prize.</li>
               <li><b className="text-txt">Risk dashboard:</b> each open position shows its distance to liquidation; the dashboard shows your win rate, max drawdown, average holding time, profit factor and fees paid — all computed from the paper trades you actually made, never from seeded numbers.</li>
+              <li><b className="text-txt">Margin-call alerts:</b> each position also shows a health status — HEALTHY at 20% or more from liquidation, AT RISK at 5–20%, CRITICAL under 5%. When a position&apos;s liquidation distance falls below your alert threshold (default 10%, changeable in the alerts panel), a red banner and a badge on the position row warn you and the alert is recorded in the alert history — one alert per position per dip, so it never spams.</li>
             </ol>
           </div>
         </div>

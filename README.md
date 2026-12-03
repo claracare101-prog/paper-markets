@@ -89,6 +89,16 @@ as memo transactions — without anyone spending a cent.
   computed from the paper trades you actually made (`src/lib/risk.ts`) —
   max drawdown is measured on the equity curve at closed-trade points, so
   it is a lower bound and the UI says so.
+- **Margin-call alerts + position health** — every open position shows a
+  health status in the Positions table (HEALTHY ≥20% from liquidation,
+  AT RISK 5–20%, CRITICAL <5% — the same bands the Liq. dist. column
+  already colours). When a position's liquidation distance falls below
+  your alert threshold (default 10%, settable 1–50% in the alerts panel),
+  a red banner appears above Positions, the row gets a ⚠ MARGIN CALL
+  badge, and the alert is recorded in a persistent alert history — one
+  alert per position per dip, so it never spams on every price tick.
+  Logic in `src/lib/alerts.ts`; all from real paper positions + live
+  prices, nothing seeded.
 - **Wallet + on-chain footprint** — Connect Phantom on **devnet** via
   wallet-adapter; shows your truncated address and devnet SOL balance. The
   app works fully in **guest mode** with no wallet. The Journal view lists
@@ -114,7 +124,7 @@ as memo transactions — without anyone spending a cent.
 ```bash
 npm install
 npm run dev      # local dev server, http://localhost:5173
-npm test         # 70 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share
+npm test         # 84 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share, alerts
 npm run build    # production static build in dist/
 npm run preview  # serve the production build locally
 ```
@@ -125,7 +135,7 @@ Deploy the contents of `dist/` to any static host (e.g. GitHub Pages).
 
 ```bash
 npm install
-npm test         # unit tests — must pass before any change lands (70 tests, vitest)
+npm test         # unit tests — must pass before any change lands (84 tests, vitest)
 npm run build    # typecheck (tsc) + production build; must be clean
 ```
 
@@ -149,6 +159,7 @@ src/
     leaderboard.ts    Wallet-keyed real board (localStorage)
     tournament.ts     Weekly Sprint: deterministic 7-day windows, local board
     risk.ts           Position + account risk from real paper trades (pure fns)
+    alerts.ts         Margin-call alerts + position health (pure fns, localStorage)
     share.ts          Sprint result text + PNG share card (real trades only)
     anchors.ts        Anchored journal records (tx sig + explorer link)
     store.ts          Paper-account state, localStorage, perp math
