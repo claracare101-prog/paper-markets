@@ -73,6 +73,22 @@ as memo transactions — without anyone spending a cent.
   **"Simulated traders — demo personas, not real people"** and never mixed
   into the real board. Hit **Copy** on any simulated trader to mirror
   their open positions, scaled to your balance.
+- **Weekly Sprint tournament** — a 7-day paper-trading sprint (Mon–Mon
+  UTC, deterministic windows from 1 Dec 2026). Every trader in this
+  browser joins automatically — guest and wallet alike — ranked by PnL%
+  since the sprint started, with a live countdown in the terminal and on
+  the Tournament page. The winner (best PnL% with at least one closed
+  trade) is announced in the UI when the sprint ends and archived under
+  past winners. Play money only — **no real prize**, none is promised.
+  The board is localStorage-only (this browser's traders) and says so.
+  Logic in `src/lib/tournament.ts`.
+- **Risk dashboard** — every open position shows its distance to
+  liquidation (%, green/amber/red); the dashboard (terminal + Journal)
+  shows win rate, max drawdown, average holding time, profit factor,
+  average win/loss, largest win/loss and total fees paid. Every figure is
+  computed from the paper trades you actually made (`src/lib/risk.ts`) —
+  max drawdown is measured on the equity curve at closed-trade points, so
+  it is a lower bound and the UI says so.
 - **Wallet + on-chain footprint** — Connect Phantom on **devnet** via
   wallet-adapter; shows your truncated address and devnet SOL balance. The
   app works fully in **guest mode** with no wallet. The Journal view lists
@@ -98,6 +114,7 @@ as memo transactions — without anyone spending a cent.
 ```bash
 npm install
 npm run dev      # local dev server, http://localhost:5173
+npm test         # 66 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk
 npm run build    # production static build in dist/
 npm run preview  # serve the production build locally
 ```
@@ -109,13 +126,15 @@ Deploy the contents of `dist/` to any static host (e.g. GitHub Pages).
 ```
 src/
   main.tsx            React entry + wallet-adapter styles
-  App.tsx             All views: terminal, predictions, copy, journal
+  App.tsx             All views: terminal, tournament, predictions, copy, journal
   index.css           Tailwind + wallet-adapter restyle
   lib/
     markets.ts        Market defs, formatting, fee/liquidation constants
     prices.ts         CoinGecko (primary) + CoinPaprika (fallback) + snapshot
     jupiter.ts        Live Jupiter Perpetuals data (read-only, mainnet)
     leaderboard.ts    Wallet-keyed real board (localStorage)
+    tournament.ts     Weekly Sprint: deterministic 7-day windows, local board
+    risk.ts           Position + account risk from real paper trades (pure fns)
     anchors.ts        Anchored journal records (tx sig + explorer link)
     store.ts          Paper-account state, localStorage, perp math
     resolution.ts     Deterministic prediction-market resolution (pure fns)

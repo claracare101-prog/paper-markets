@@ -20,8 +20,20 @@ import { loadBoard, recordBoardEntry, shortWallet, type BoardEntry } from './lib
 import { loadAnchors, recordAnchor, type AnchorRecord } from './lib/anchors'
 import { fetchJupiterMarkets, type JupiterMarket } from './lib/jupiter'
 import { liqPrice, loadAccount, openFee, resetAccount, saveAccount, uid, unrealizedPnl, type AccountState, type Position, type Side } from './lib/store'
+import { accountRisk, formatHolding, positionRisk } from './lib/risk'
+import {
+  emptyTournamentState,
+  formatCountdown,
+  loadTournament,
+  rolloverIfNeeded,
+  saveTournament,
+  sprintLabel,
+  sprintWindow,
+  upsertTournamentEntry,
+  type TournamentState,
+} from './lib/tournament'
 
-type View = 'terminal' | 'predictions' | 'copy' | 'journal'
+type View = 'terminal' | 'predictions' | 'copy' | 'journal' | 'tournament'
 
 const NETWORK = clusterApiUrl('devnet')
 
@@ -153,6 +165,22 @@ function PaperApp() {
   const [jup, setJup] = useState<Record<string, JupiterMarket> | null>(null)
   const [jupError, setJupError] = useState(false)
   const [anchors, setAnchors] = useState<AnchorRecord[]>(loadAnchors)
+  // Weekly Sprint tournament (localStorage only — traders of this browser).
+  // Loaded once; rolls over to the next sprint automatically when the
+  // window ends, archiving the previous sprint's winner.
+  const [tournament, setTournament] = useState<TournamentState>(() => {
+    const now = Date.now()
+    const w = sprintWindow(now)
+    const loaded = loadTournament()
+    if (!loaded) {
+      const s = emptyTournamentState(w.id)
+      saveTournament(s)
+      return s
+    }
+    return rolloverIfNeeded(loaded, now).state
+  })
+  // Ticking clock for the sprint countdown (1s).
+  const [nowMs, setNowMs] = useState<number>(() => Date.now())
 
   const { connection } = useConnection()
   const { publicKey, sendTransaction, connected } = useWallet()
@@ -524,6 +552,55 @@ function PaperApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [account, totalPnl, publicKey])
 
+  // --- Weekly Sprint tournament ---------------------------------------------
+  // Every paper trader in this browser joins automatically — guest and
+  // wallet alike. The entry is derived from the real paper account only:
+  // equity now, closed trades and wins from the trade journal.
+  const sprint = sprintWindow(nowMs)
+  const traderId = publicKey ? publicKey.toBase58() : 'guest'
+  const traderLabel = publicKey ? shortWallet(publicKey.toBase58()) : 'Guest (this browser)'
+  const closedStats = useMemo(() => {
+    const closed = account.trades.filter((t) => t.action === 'CLOSE' || t.action === 'LIQUIDATED')
+    return { closed: closed.length, wins: closed.filter((t) => (t.pnl ?? 0) - t.fee > 0).length }
+  }, [account.trades])
+  const mySprintRank = useMemo(() => {
+    const idx = tournament.entries.findIndex((e) => e.traderId === traderId)
+    return idx >= 0 ? idx + 1 : null
+  }, [tournament.entries, traderId])
+  const mySprintEntry = tournament.entries.find((e) => e.traderId === traderId) ?? null
+  const sprintLeader = tournament.entries[0] ?? null
+
+  // Ticking clock for the countdown.
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  // Roll over to the next sprint when the window ends while the app is open.
+  useEffect(() => {
+    setTournament((prev) => {
+      if (sprintWindow(nowMs).id === prev.sprintId) return prev
+      return rolloverIfNeeded(prev, nowMs).state
+    })
+  }, [nowMs])
+
+  // Keep this trader's sprint entry in sync with the paper account.
+  useEffect(() => {
+    setTournament((prev) => {
+      const rolled = rolloverIfNeeded(prev, Date.now()).state
+      const nextEntries = upsertTournamentEntry(
+        rolled.entries, traderId, traderLabel, equity, closedStats.closed, closedStats.wins,
+      )
+      const next: TournamentState = { ...rolled, entries: nextEntries }
+      saveTournament(next)
+      return next
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [account, equity, traderId])
+
+  // Risk dashboard figures — computed from this paper account's real trades.
+  const risk = useMemo(() => accountRisk(account, equity), [account, equity])
+
   const navBtn = (v: View, label: string) => (
     <button
       key={v}
@@ -546,6 +623,7 @@ function PaperApp() {
           </div>
           <nav className="flex items-center gap-1">
             {navBtn('terminal', 'Terminal')}
+            {navBtn('tournament', 'Tournament')}
             {navBtn('predictions', 'Predictions')}
             {navBtn('copy', 'Copy Trading')}
             {navBtn('journal', 'Journal')}
@@ -646,6 +724,21 @@ function PaperApp() {
 
             {/* Chart + positions */}
             <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded border border-gold/40 bg-gold/10 px-3 py-2 text-sm">
+                <span className="font-extrabold text-gold">{sprintLabel(sprint)}</span>
+                <span className="font-mono font-bold">ends in {formatCountdown(sprint.endMs - nowMs)}</span>
+                <span className="text-mut">
+                  {sprintLeader
+                    ? <>Leader: <b className="text-txt">{sprintLeader.label}</b> <span className={`font-mono font-bold ${sprintLeader.pnlPct >= 0 ? 'text-up' : 'text-down'}`}>{sprintLeader.pnlPct >= 0 ? '+' : ''}{sprintLeader.pnlPct.toFixed(2)}%</span> · {sprintLeader.closedTrades} closed</>
+                    : 'No traders yet — open a position and you lead the board.'}
+                </span>
+                <span className="ml-auto text-mut">
+                  {mySprintEntry
+                    ? <>You: <b className="text-gold">#{mySprintRank}</b> <span className={`font-mono font-bold ${mySprintEntry.pnlPct >= 0 ? 'text-up' : 'text-down'}`}>{mySprintEntry.pnlPct >= 0 ? '+' : ''}{mySprintEntry.pnlPct.toFixed(2)}%</span></>
+                    : 'You are on the board — trade to set your rank.'}
+                  {' '}<button onClick={() => setView('tournament')} className="font-bold text-teal hover:underline">View tournament →</button>
+                </span>
+              </div>
               <div className="flex flex-wrap items-center gap-3 rounded border border-line bg-panel px-3 py-2">
                 <span className="text-lg font-extrabold">{symbol}<span className="text-mut">/USD Perp</span></span>
                 <span className="font-mono text-xl font-bold">{live ? `$${fmtPrice(symbol, live.price)}` : '—'}</span>
@@ -720,7 +813,7 @@ function PaperApp() {
                       <thead>
                         <tr className="text-[11px] uppercase tracking-wide text-dim">
                           <th className="py-1 pr-2">Market</th><th className="py-1 pr-2">Side</th><th className="py-1 pr-2">Entry</th><th className="py-1 pr-2">Mark</th>
-                          <th className="py-1 pr-2">Lev</th><th className="py-1 pr-2">Margin</th><th className="py-1 pr-2">uPnL</th><th className="py-1 pr-2">ROE</th><th className="py-1 pr-2">Liq. price</th><th />
+                          <th className="py-1 pr-2">Lev</th><th className="py-1 pr-2">Margin</th><th className="py-1 pr-2">uPnL</th><th className="py-1 pr-2">ROE</th><th className="py-1 pr-2">Liq. price</th><th className="py-1 pr-2">Liq. dist.</th><th />
                         </tr>
                       </thead>
                       <tbody>
@@ -728,6 +821,7 @@ function PaperApp() {
                           const mark = markPrice(pos.symbol)
                           const pnl = mark === null ? 0 : unrealizedPnl(pos, mark)
                           const roe = (pnl / pos.margin) * 100
+                          const pr = mark === null ? null : positionRisk(pos, mark)
                           return (
                             <tr key={pos.id} className="border-t border-line font-mono text-[13px]">
                               <td className="py-2 pr-2 font-sans font-bold">{pos.symbol}{pos.copiedFrom ? <span className="ml-1 text-[10px] font-semibold text-gold">via {pos.copiedFrom}</span> : ''}</td>
@@ -739,6 +833,9 @@ function PaperApp() {
                               <td className={`py-2 pr-2 font-bold ${pnl >= 0 ? 'text-up' : 'text-down'}`}>{fmtSigned(pnl)}</td>
                               <td className={`py-2 pr-2 font-bold ${roe >= 0 ? 'text-up' : 'text-down'}`}>{roe >= 0 ? '+' : ''}{roe.toFixed(1)}%</td>
                               <td className="py-2 pr-2 text-down">${fmtPrice(pos.symbol, liqPrice(pos.entry, pos.side, pos.leverage))}</td>
+                              <td className={`py-2 pr-2 font-bold ${pr === null ? 'text-mut' : pr.liqDistancePct < 5 ? 'text-down' : pr.liqDistancePct < 20 ? 'text-gold' : 'text-up'}`}>
+                                {pr === null ? '—' : `${pr.liqDistancePct.toFixed(1)}%`}
+                              </td>
                               <td className="py-2 text-right">
                                 <button onClick={() => closePosition(pos)} className="rounded bg-down/15 px-2 py-1 text-xs font-bold text-down hover:bg-down/25">Close</button>
                               </td>
@@ -750,6 +847,8 @@ function PaperApp() {
                   </div>
                 )}
               </Panel>
+
+              <RiskPanel risk={risk} />
 
               <Panel title="Trade history">
                 {account.trades.length === 0 ? (
@@ -827,6 +926,16 @@ function PaperApp() {
           </div>
         )}
 
+        {view === 'tournament' && (
+          <TournamentView
+            tournament={tournament}
+            sprint={sprint}
+            nowMs={nowMs}
+            traderId={traderId}
+            onTrade={() => setView('terminal')}
+          />
+        )}
+
         {view === 'predictions' && (
           <PredictionsView
             markets={predMarkets}
@@ -860,7 +969,9 @@ function PaperApp() {
         )}
 
         {view === 'journal' && (
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_360px]">
+          <div className="space-y-3">
+            <RiskPanel risk={risk} />
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_360px]">
             <Panel title={`Trade journal — ${account.trades.length} entries`}>
               {account.trades.length === 0 ? (
                 <p className="text-sm text-mut">Your trades will appear here. Open a position in the Terminal to start your journal.</p>
@@ -926,6 +1037,7 @@ function PaperApp() {
               </div>
             </Panel>
           </div>
+          </div>
         )}
       </main>
 
@@ -947,9 +1059,147 @@ function PaperApp() {
               <li><b className="text-txt">Copy trading:</b> mirror a simulated trader&apos;s open positions, scaled to your balance (they are labelled demo personas — the real board is keyed by wallet address). Your own account is ranked on the real board when a wallet is connected.</li>
               <li><b className="text-txt">Real perps, read live:</b> the panel under the chart shows Jupiter Perpetuals&apos; live mainnet prices, volume and long/short utilization — a real on-chain Solana perps venue, read-only. The spread column benchmarks our paper spot against the real perp price.</li>
               <li><b className="text-txt">On-chain footprint (optional):</b> connect Phantom on devnet and anchor your trade journal — a memo transaction carrying only the SHA-256 hash of your journal. No real funds, ever. It needs a little devnet SOL in the wallet (free from faucet.solana.com — it works from a phone browser).</li>
+              <li><b className="text-txt">Weekly Sprint tournament:</b> a 7-day paper-trading sprint (Mon–Mon UTC). Every trader in this browser joins automatically, guest or wallet, ranked by PnL% since the sprint started; the winner (best PnL% with at least one closed trade) is announced when the sprint ends. Play money only — there is no real prize.</li>
+              <li><b className="text-txt">Risk dashboard:</b> each open position shows its distance to liquidation; the dashboard shows your win rate, max drawdown, average holding time, profit factor and fees paid — all computed from the paper trades you actually made, never from seeded numbers.</li>
             </ol>
           </div>
         </div>
+      )}
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Risk dashboard — every number comes from this paper account's real
+// trades (see src/lib/risk.ts). Max drawdown is measured on the equity
+// curve at closed-trade points, so it is a lower bound on the true
+// drawdown — intra-trade swings between closes are not in the curve.
+// ---------------------------------------------------------------------------
+function RiskPanel({ risk }: { risk: import('./lib/risk').AccountRisk }) {
+  const stat = (label: string, value: React.ReactNode, sub?: string) => (
+    <div className="rounded border border-line bg-panel2 px-3 py-2">
+      <div className="text-[11px] uppercase tracking-wide text-dim">{label}</div>
+      <div className="font-mono text-base font-bold">{value}</div>
+      {sub && <div className="text-[11px] text-dim">{sub}</div>}
+    </div>
+  )
+  return (
+    <Panel title="Risk dashboard — your paper account" right={<span className="text-[11px] normal-case text-dim">from your real paper trades only</span>}>
+      {risk.closedCount === 0 ? (
+        <p className="text-sm text-mut">
+          No closed trades yet — win rate, drawdown, holding time and profit factor appear after your first close.
+          Open positions already show their liquidation distance in the table above.
+        </p>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+            {stat('Win rate', `${risk.winRatePct.toFixed(0)}%`, `${risk.wins}W / ${risk.losses}L of ${risk.closedCount} closed`)}
+            {stat('Max drawdown', <span className="text-down">-{risk.maxDrawdownPct.toFixed(2)}%</span>, `${fmtUsd(risk.maxDrawdownUsd)} from peak`)}
+            {stat('Avg holding', formatHolding(risk.avgHoldingMs), `${risk.pairsCount} paired trades`)}
+            {stat('Profit factor', risk.profitFactor === null ? '—' : risk.profitFactor.toFixed(2), risk.profitFactor === null ? 'no losing trades yet' : 'gross wins / gross losses')}
+            {stat('Avg win', risk.avgWin === null ? '—' : fmtUsd(risk.avgWin))}
+            {stat('Avg loss', risk.avgLoss === null ? '—' : fmtUsd(risk.avgLoss))}
+            {stat('Largest win', risk.largestWin === null ? '—' : <span className="text-up">{fmtUsd(risk.largestWin)}</span>)}
+            {stat('Largest loss', risk.largestLoss === null ? '—' : <span className="text-down">{fmtUsd(risk.largestLoss)}</span>)}
+          </div>
+          <p className="mt-2 text-[11px] leading-relaxed text-dim">
+            Realized PnL {fmtSigned(risk.realizedPnlNet)} after fees · total fees paid {fmtUsd(risk.totalFeesPaid)} ·
+            max drawdown is measured at closed-trade points (a lower bound — swings inside open trades are not in the curve).
+          </p>
+        </>
+      )}
+    </Panel>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Tournament view — Weekly Sprint board, countdown, past winners.
+// ---------------------------------------------------------------------------
+function TournamentView({ tournament, sprint, nowMs, traderId, onTrade }: {
+  tournament: TournamentState
+  sprint: import('./lib/tournament').SprintWindow
+  nowMs: number
+  traderId: string
+  onTrade: () => void
+}) {
+  const entries = tournament.entries
+  const myIdx = entries.findIndex((e) => e.traderId === traderId)
+  const myEntry = myIdx >= 0 ? entries[myIdx] : null
+  const lastWinner = tournament.pastWinners[0] ?? null
+  return (
+    <div className="space-y-3">
+      <Panel title={sprintLabel(sprint)} right={<span className="font-mono text-xs font-bold text-gold">ends in {formatCountdown(sprint.endMs - nowMs)}</span>}>
+        <p className="text-sm leading-relaxed text-mut">
+          A 7-day paper-trading sprint. Every trader in this browser joins automatically — guest and wallet alike —
+          and the board ranks <b className="text-txt">PnL% since the sprint started</b>. The winner is the best PnL%
+          among traders with at least one closed trade, announced here when the sprint ends.
+          Play money only — <b className="text-txt">there is no real prize</b>, the sprint is a reason to come back and trade better.
+          The board lives in this browser&apos;s localStorage; it is not a global leaderboard, and it never pretends to be one.
+        </p>
+        {lastWinner && (
+          <p className="mt-2 rounded border border-gold/40 bg-gold/10 px-3 py-2 text-sm">
+            <b className="text-gold">Last sprint winner: {lastWinner.winnerLabel}</b> — {lastWinner.pnlPct >= 0 ? '+' : ''}{lastWinner.pnlPct.toFixed(2)}% over {lastWinner.closedTrades} closed trades ({lastWinner.sprintLabel}).
+          </p>
+        )}
+        {myEntry ? (
+          <p className="mt-2 text-sm">
+            You rank <b className="text-gold">#{myIdx + 1}</b> of {entries.length} with{' '}
+            <span className={`font-mono font-bold ${myEntry.pnlPct >= 0 ? 'text-up' : 'text-down'}`}>{myEntry.pnlPct >= 0 ? '+' : ''}{myEntry.pnlPct.toFixed(2)}%</span>
+            {' '}· {myEntry.closedTrades} closed trades · {myEntry.wins} wins.
+          </p>
+        ) : (
+          <p className="mt-2 text-sm text-mut">You are not on the board yet — open a position in the Terminal and your sprint entry appears automatically.</p>
+        )}
+      </Panel>
+      <Panel title={`Sprint board — ${entries.length} trader${entries.length === 1 ? '' : 's'}`}>
+        {entries.length === 0 ? (
+          <div className="py-4 text-center">
+            <p className="mb-3 text-sm text-mut">No traders in this sprint yet. Be the first on the board.</p>
+            <button onClick={onTrade} className="rounded bg-up px-4 py-2 text-sm font-extrabold text-ink">Open your first paper trade →</button>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[560px] text-left text-sm">
+              <thead>
+                <tr className="text-[11px] uppercase tracking-wide text-dim">
+                  <th className="py-1 pr-2">#</th><th className="py-1 pr-2">Trader</th><th className="py-1 pr-2">PnL% (sprint)</th>
+                  <th className="py-1 pr-2">Equity</th><th className="py-1 pr-2">Closed</th><th className="py-1 pr-2">Wins</th>
+                </tr>
+              </thead>
+              <tbody>
+                {entries.map((e, i) => (
+                  <tr key={e.traderId} className={`border-t border-line ${e.traderId === traderId ? 'bg-gold/5' : ''}`}>
+                    <td className="py-2 pr-2 font-mono text-mut">{i + 1}</td>
+                    <td className="py-2 pr-2">
+                      <span className="font-bold">{e.label}</span>
+                      {e.traderId === traderId && <span className="ml-1 text-xs font-bold text-gold">(you)</span>}
+                      {i === 0 && e.closedTrades >= 1 && <span className="ml-1 text-xs font-bold text-gold">· leading</span>}
+                    </td>
+                    <td className={`py-2 pr-2 font-mono font-bold ${e.pnlPct >= 0 ? 'text-up' : 'text-down'}`}>
+                      {e.pnlPct >= 0 ? '+' : ''}{e.pnlPct.toFixed(2)}%
+                    </td>
+                    <td className="py-2 pr-2 font-mono">{fmtUsd(e.equity)}</td>
+                    <td className="py-2 pr-2 font-mono">{e.closedTrades}</td>
+                    <td className="py-2 pr-2 font-mono">{e.wins}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+      {tournament.pastWinners.length > 0 && (
+        <Panel title="Past sprint winners">
+          <div className="space-y-1">
+            {tournament.pastWinners.map((w) => (
+              <div key={w.sprintId} className="flex flex-wrap gap-2 border-b border-line/60 py-1.5 text-sm">
+                <span className="font-bold text-gold">{w.winnerLabel}</span>
+                <span className="font-mono">{w.pnlPct >= 0 ? '+' : ''}{w.pnlPct.toFixed(2)}%</span>
+                <span className="text-mut">{w.closedTrades} closed trades · {w.sprintLabel} · ended {new Date(w.endedAtMs).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })}</span>
+              </div>
+            ))}
+          </div>
+        </Panel>
       )}
     </div>
   )
