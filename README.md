@@ -33,7 +33,9 @@ perps DEX: paper traders today are funded traders tomorrow.
 
 Why Solana: cheap, fast settlement makes the play-money loop feel instant;
 the app reads live perp data from Jupiter Perpetuals, a real on-chain Solana
-perps venue, and benchmarks every paper price against it; and devnet gives
+perps venue, and benchmarks every paper price against it; it also reads
+Pyth's live price-feed accounts straight off Solana mainnet — price,
+confidence and publish time per market, no API in between; and devnet gives
 the app a real on-chain footprint — trade journals can be anchored on-chain
 as memo transactions — without anyone spending a cent.
 
@@ -59,6 +61,21 @@ as memo transactions — without anyone spending a cent.
   price. Jupiter's 0.06% open fee is the same fee our paper trades charge.
   No wallet, no signing; the panel degrades to a retry note if Jupiter is
   unreachable.
+- **Pyth oracle — read on-chain (read-only)** — a panel under the Jupiter
+  panel reads Pyth Network's live pull-oracle price-feed accounts straight
+  from Solana mainnet (one `getMultipleAccountsInfo` call, no API key, no
+  wallet, no signing): price, ± confidence interval and publish time per
+  market, plus the divergence from our paper spot and a Solscan link to
+  each feed account. Feed addresses were verified live 3 Dec 2026 and
+  cross-checked against CoinGecko in the same minute (all within 0.06%).
+  The famous legacy SOL account `H6AR…` is frozen and is deliberately NOT
+  used; the Pyth Hermes HTTP API is 401 from the build VM, so the app
+  reads the accounts directly instead. BONK's pull feed has no live
+  updater (last publish 16 days before the check), so it shows STALE with
+  its last publish time instead of a fresh-looking number. Prediction
+  markets still resolve on the CoinGecko rule — Pyth is an independent
+  on-chain witness, not the resolver. Logic in `src/lib/pyth.ts`
+  (10 unit tests, including the real captured SOL account bytes as fixture).
 - **Prediction markets** — 6 pre-seeded Yes/No price-target markets
   (e.g. "SOL above $75 by Fri Dec 4?", "BTC above $62,000 by Tue Dec 8?").
   Shares cost their implied probability and pay $1.00 if they win. At
@@ -106,14 +123,12 @@ as memo transactions — without anyone spending a cent.
   transaction (SystemProgram + Memo) recording the SHA-256 hash of your
   journal — best effort, never blocking, never requires real funds.
   Successful anchors are stored with their tx signature + explorer link.
-  Status 3 Dec 2026: the anchor transaction itself is proven — its exact
-  instructions simulate successfully on devnet (`err: null`, memo log
-  visible) — but a live anchor still needs 10,000 lamports of devnet SOL
-  in the wallet, and every faucet route from the build VM is blocked
-  (RPC faucet closed, web faucet captcha never verifies from the VM,
-  on-chain PoW faucets drained). It works the moment the wallet holds
-  devnet SOL (free from faucet.solana.com, which works from a phone
-  browser).
+  Status 3 Dec 2026: LIVE — a journal anchor is finalized on devnet
+  (signature `4BZmAAReLSiKGtenaKQYTEg26LrJZTB2wXGAZNNvt2RKjdbZamLA14oPByY8323V5Lhn9X4xgGiMX14wtHjp2gD1`,
+  slot 529056347, fee 5000 lamports, `err: null`; memo log reads
+  "PaperMarkets journal f78c329d8db6215f | 1 trades"). It needs a little
+  devnet SOL in the wallet (free from faucet.solana.com — it works from a
+  phone browser).
 - **Polish** — dark pro-terminal layout (left market list, center chart +
   positions, right order ticket + leaderboard), live price ticker, "How it
   works" explainer. No purple gradients, no lorem ipsum, no placeholder
@@ -124,7 +139,7 @@ as memo transactions — without anyone spending a cent.
 ```bash
 npm install
 npm run dev      # local dev server, http://localhost:5173
-npm test         # 84 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share, alerts
+npm test         # 94 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share, alerts, pyth oracle
 npm run build    # production static build in dist/
 npm run preview  # serve the production build locally
 ```
@@ -135,7 +150,7 @@ Deploy the contents of `dist/` to any static host (e.g. GitHub Pages).
 
 ```bash
 npm install
-npm test         # unit tests — must pass before any change lands (84 tests, vitest)
+npm test         # unit tests — must pass before any change lands (94 tests, vitest)
 npm run build    # typecheck (tsc) + production build; must be clean
 ```
 
@@ -156,6 +171,7 @@ src/
     markets.ts        Market defs, formatting, fee/liquidation constants
     prices.ts         CoinGecko (primary) + CoinPaprika (fallback) + snapshot
     jupiter.ts        Live Jupiter Perpetuals data (read-only, mainnet)
+    pyth.ts           Live Pyth pull-oracle feeds, read off mainnet accounts (read-only)
     leaderboard.ts    Wallet-keyed real board (localStorage)
     tournament.ts     Weekly Sprint: deterministic 7-day windows, local board
     risk.ts           Position + account risk from real paper trades (pure fns)
@@ -187,7 +203,15 @@ docs/
   - Deliberately not used: Jupiter price API (404), Binance (geo-blocked
     451), Pyth Hermes (401), Drift DLOB + Phoenix API (unreachable from
     the build VM). Jupiter *Perpetuals* market data (a different API,
-    `perps-api.jup.ag`) is used read-only for the real-perps panel.
+    `perps-api.jup.ag`) is used read-only for the real-perps panel, and
+    Pyth prices are read directly from the on-chain pull-oracle accounts
+    (`src/lib/pyth.ts`) instead of Hermes — the legacy Pyth SOL account
+    `H6ARHf6YXhGYeQfUzQNGk6rDNnLBQKrenN712K4AQJEG` is frozen (not updated
+    since 2024) and is not used. A live on-chain order book was not built:
+    Phoenix/Drift order-book APIs are unreachable from the build VM and
+    deserializing an on-chain book without their SDKs is out of scope for
+    this round; the oracle panel above is the on-chain data that could be
+    verified real.
 - **Fees:** 0.06% taker fee on notional per open/close — the same 0.06%
   Jupiter Perpetuals charges on mainnet. **Liquidation:**
   isolated margin, 0.5% maintenance margin.
@@ -195,9 +219,9 @@ docs/
 ## Disclaimer
 
 PaperMarkets uses **play money only**. Nothing here is real trading, real
-advice, or a real financial product. Prices are real (CoinGecko); balances,
-positions and payouts are simulated in your browser. The optional devnet
-memo transaction uses free devnet SOL and records only a hash, never your
-data.
+advice, or a real financial product. Prices are real (CoinGecko, Jupiter
+Perpetuals, Pyth on-chain); balances, positions and payouts are simulated
+in your browser. The optional devnet memo transaction uses free devnet SOL
+and records only a hash, never your data.
 
 Built Dec 2026 for the Solana Perps & Prediction Markets Hackathon.

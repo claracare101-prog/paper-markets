@@ -19,6 +19,7 @@ import { COPY_TRADERS } from './lib/copyTraders'
 import { loadBoard, recordBoardEntry, shortWallet, type BoardEntry } from './lib/leaderboard'
 import { loadAnchors, recordAnchor, type AnchorRecord } from './lib/anchors'
 import { fetchJupiterMarkets, type JupiterMarket } from './lib/jupiter'
+import { fetchPythPrices, formatPythAge, isPythStale, pythDivergencePct, solscanAccountUrl, type PythQuote } from './lib/pyth'
 import { liqPrice, loadAccount, openFee, resetAccount, saveAccount, uid, unrealizedPnl, type AccountState, type Position, type Side } from './lib/store'
 import { accountRisk, formatHolding, positionRisk } from './lib/risk'
 import {
@@ -222,6 +223,10 @@ function PaperApp() {
   const [board, setBoard] = useState<BoardEntry[]>(loadBoard)
   const [jup, setJup] = useState<Record<string, JupiterMarket> | null>(null)
   const [jupError, setJupError] = useState(false)
+  // Pyth oracle, read on-chain (see src/lib/pyth.ts). Same degrade rule
+  // as Jupiter: a failed poll never touches the rest of the app.
+  const [pyth, setPyth] = useState<Record<string, PythQuote | null> | null>(null)
+  const [pythError, setPythError] = useState(false)
   const [anchors, setAnchors] = useState<AnchorRecord[]>(loadAnchors)
   // Margin-call alerts — the app's ONE alert system (src/lib/alerts.ts).
   // Threshold is user-settable (default 10%); history persists in
@@ -361,6 +366,29 @@ function PaperApp() {
         // numbers, the next poll retries silently.
       } catch {
         if (alive) setJupError(true)
+      }
+    }
+    load()
+    const timer = window.setInterval(load, 30000)
+    return () => { alive = false; window.clearInterval(timer) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // --- Pyth oracle, read on-chain (read-only, no wallet, no signing) ------
+  // One mainnet RPC call for all five feed accounts, polled every 30s.
+  // A feed that is missing or unparseable shows as unavailable for that
+  // row only; a stale feed (BONK has no live updater) shows STALE with
+  // its last publish time instead of a fresh-looking number.
+  useEffect(() => {
+    let alive = true
+    const load = async () => {
+      try {
+        const data = await fetchPythPrices()
+        if (!alive) return
+        setPyth(data)
+        setPythError(false)
+      } catch {
+        if (alive) setPythError(true)
       }
     }
     load()
@@ -935,6 +963,59 @@ function PaperApp() {
                 )}
               </Panel>
 
+              <Panel title="Pyth oracle — on-chain prices · Solana mainnet (read-only)" right={<span className="text-[11px] normal-case text-dim">live · api.mainnet-beta.solana.com</span>}>
+                {pyth === null ? (
+                  <p className="text-sm text-mut">{pythError ? 'Pyth feed unavailable — retrying. Your paper prices above are unaffected.' : 'Reading Pyth price-feed accounts on Solana mainnet…'}</p>
+                ) : (
+                  <>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[640px] text-left text-sm">
+                        <thead>
+                          <tr className="text-[11px] uppercase tracking-wide text-dim">
+                            <th className="py-1 pr-2">Market</th><th className="py-1 pr-2">Pyth price (on-chain)</th><th className="py-1 pr-2">± conf.</th>
+                            <th className="py-1 pr-2">Paper spot</th><th className="py-1 pr-2">Divergence</th><th className="py-1 pr-2">Published</th><th className="py-1 pr-2">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {['SOL', 'BTC', 'ETH', 'JUP', 'BONK'].map((sym) => {
+                            const row = pyth[sym]
+                            const paper = prices?.[sym]?.price
+                            const div = row && paper !== undefined ? pythDivergencePct(row.price, paper) : null
+                            const liveAge = row ? Math.max(0, Math.floor(nowMs / 1000) - row.publishTime) : null
+                            const liveStale = row && liveAge !== null ? isPythStale(liveAge) : false
+                            return (
+                              <tr key={sym} className="border-t border-line font-mono text-[13px]">
+                                <td className="py-2 pr-2 font-sans font-bold">{sym}<span className="text-dim">/USD</span>{' '}
+                                  {row && (
+                                    <a className="text-[11px] font-normal text-dim underline" href={solscanAccountUrl(row.feedAccount)} target="_blank" rel="noreferrer" title={`Pyth feed account ${row.feedAccount}`}>feed ↗</a>
+                                  )}
+                                </td>
+                                <td className="py-2 pr-2 font-bold">{row ? `$${fmtPrice(sym, row.price)}` : '—'}</td>
+                                <td className="py-2 pr-2">{row ? `±${((row.conf / row.price) * 100).toFixed(2)}%` : '—'}</td>
+                                <td className="py-2 pr-2">{paper === undefined ? '—' : `$${fmtPrice(sym, paper)}`}</td>
+                                <td className={`py-2 pr-2 font-bold ${div === null ? '' : Math.abs(div) > 2 ? 'text-gold' : 'text-mut'}`}>
+                                  {div === null ? '—' : `${div >= 0 ? '+' : ''}${div.toFixed(2)}%`}
+                                </td>
+                                <td className="py-2 pr-2">{row && liveAge !== null ? formatPythAge(liveAge) : '—'}</td>
+                                <td className={`py-2 pr-2 font-sans font-bold ${!row ? 'text-mut' : liveStale ? 'text-gold' : 'text-up'}`}>
+                                  {!row ? 'UNAVAILABLE' : liveStale ? 'STALE' : 'LIVE'}
+                                </td>
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    <p className="mt-2 text-[11px] leading-relaxed text-dim">
+                      Pyth Network pull-oracle feeds, read straight from their accounts on Solana mainnet (program <span className="font-mono">rec5EKMG…LtFJ</span>) — one RPC call, no API key, no wallet, no signing.
+                      Each price carries its confidence interval and publish time; the divergence column compares it with our paper spot.
+                      BONK&apos;s feed has no live updater, so it shows STALE with its last publish time instead of a fresh-looking number.
+                      Prediction markets still resolve on the CoinGecko rule in <span className="font-mono">src/lib/resolution.ts</span> — Pyth is an independent on-chain witness, not the resolver.
+                    </p>
+                  </>
+                )}
+              </Panel>
+
               {activeMarginCalls.length > 0 && (
                 <div className="rounded border border-down/60 bg-down/15 px-3 py-2 text-sm font-bold text-down" role="alert">
                   ⚠ MARGIN CALL — {activeMarginCalls.length} position{activeMarginCalls.length > 1 ? 's are' : ' is'} within {alertThreshold}% of liquidation:{' '}
@@ -1244,9 +1325,10 @@ function PaperApp() {
             <ol className="list-decimal space-y-2 pl-5 text-sm leading-relaxed text-mut">
               <li><b className="text-txt">You start with $10,000 play USDC.</b> It is not real money and never leaves your browser — everything is stored in localStorage.</li>
               <li><b className="text-txt">Perps:</b> go long or short SOL, BTC, ETH, JUP or BONK with 1–20x leverage. Prices and candles are live from CoinGecko. PnL, ROE and liquidation prices update on every tick; hit liquidation and the position closes automatically.</li>
-              <li><b className="text-txt">Predictions:</b> buy YES or NO shares on price targets. A share costs its probability (e.g. $0.42) and pays $1 if you are right. At expiry the market resolves itself against the live CoinGecko price — YES wins if the price is above target. No oracle, no committee: the rule is one pure function in <span className="font-mono text-xs">src/lib/resolution.ts</span>.</li>
+              <li><b className="text-txt">Predictions:</b> buy YES or NO shares on price targets. A share costs its probability (e.g. $0.42) and pays $1 if you are right. At expiry the market resolves itself against the live CoinGecko price — YES wins if the price is above target. No committee: the rule is one pure function in <span className="font-mono text-xs">src/lib/resolution.ts</span>. The Pyth panel below shows the same prices read on-chain as an independent check.</li>
               <li><b className="text-txt">Copy trading:</b> mirror a simulated trader&apos;s open positions, scaled to your balance (they are labelled demo personas — the real board is keyed by wallet address). Your own account is ranked on the real board when a wallet is connected.</li>
               <li><b className="text-txt">Real perps, read live:</b> the panel under the chart shows Jupiter Perpetuals&apos; live mainnet prices, volume and long/short utilization — a real on-chain Solana perps venue, read-only. The spread column benchmarks our paper spot against the real perp price.</li>
+              <li><b className="text-txt">Pyth oracle, read on-chain:</b> the panel under the Jupiter panel reads Pyth&apos;s live price-feed accounts straight from Solana mainnet (no API, no key) — price, confidence interval and publish time per market, with the divergence from our paper spot. BONK&apos;s feed has no live updater, so it shows STALE honestly instead of a fresh-looking number.</li>
               <li><b className="text-txt">On-chain footprint (optional):</b> connect Phantom on devnet and anchor your trade journal — a memo transaction carrying only the SHA-256 hash of your journal. No real funds, ever. It needs a little devnet SOL in the wallet (free from faucet.solana.com — it works from a phone browser).</li>
               <li><b className="text-txt">Weekly Sprint tournament:</b> a 7-day paper-trading sprint (Mon–Mon UTC). Every trader in this browser joins automatically, guest or wallet, ranked by PnL% since the sprint started; the winner (best PnL% with at least one closed trade) is announced when the sprint ends. Play money only — there is no real prize.</li>
               <li><b className="text-txt">Risk dashboard:</b> each open position shows its distance to liquidation; the dashboard shows your win rate, max drawdown, average holding time, profit factor and fees paid — all computed from the paper trades you actually made, never from seeded numbers.</li>
