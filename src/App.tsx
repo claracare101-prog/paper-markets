@@ -17,6 +17,8 @@ import { fetchCandles, fetchLivePrices, loadSnapshot, type Candle, type PriceMap
 import { payoutPerShare, resolveMarket, seedPredMarkets, type PredMarketState, type PredOutcome } from './lib/resolution'
 import { COPY_TRADERS } from './lib/copyTraders'
 import { loadBoard, recordBoardEntry, shortWallet, type BoardEntry } from './lib/leaderboard'
+import { loadAnchors, recordAnchor, type AnchorRecord } from './lib/anchors'
+import { fetchJupiterMarkets, type JupiterMarket } from './lib/jupiter'
 import { liqPrice, loadAccount, openFee, resetAccount, saveAccount, uid, unrealizedPnl, type AccountState, type Position, type Side } from './lib/store'
 
 type View = 'terminal' | 'predictions' | 'copy' | 'journal'
@@ -148,6 +150,9 @@ function PaperApp() {
   const [anchorBusy, setAnchorBusy] = useState(false)
   const [solBalance, setSolBalance] = useState<number | null>(null)
   const [board, setBoard] = useState<BoardEntry[]>(loadBoard)
+  const [jup, setJup] = useState<Record<string, JupiterMarket> | null>(null)
+  const [jupError, setJupError] = useState(false)
+  const [anchors, setAnchors] = useState<AnchorRecord[]>(loadAnchors)
 
   const { connection } = useConnection()
   const { publicKey, sendTransaction, connected } = useWallet()
@@ -243,6 +248,32 @@ function PaperApp() {
     if (!publicKey) { setSolBalance(null); return }
     connection.getBalance(publicKey).then((lamports) => setSolBalance(lamports / LAMPORTS_PER_SOL)).catch(() => setSolBalance(null))
   }, [publicKey, connection])
+
+  // --- Real perps from Jupiter (read-only, no wallet, no signing) -----------
+  // Live mainnet numbers from a real on-chain Solana perps venue, polled
+  // every 30s. If Jupiter is unreachable the panel degrades to a retry
+  // note — the rest of the app never depends on it.
+  useEffect(() => {
+    let alive = true
+    const load = async () => {
+      try {
+        const data = await fetchJupiterMarkets()
+        if (!alive) return
+        if (Object.keys(data).length > 0) {
+          setJup((prev) => ({ ...prev, ...data }))
+          setJupError(false)
+        }
+        // Empty data with previous data on screen: keep showing the old
+        // numbers, the next poll retries silently.
+      } catch {
+        if (alive) setJupError(true)
+      }
+    }
+    load()
+    const timer = window.setInterval(load, 30000)
+    return () => { alive = false; window.clearInterval(timer) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const markPrice = useCallback((sym: string): number | null => {
     const p = prices?.[sym]
@@ -462,6 +493,7 @@ function PaperApp() {
       }))
       tx.add(SystemProgram.transfer({ fromPubkey: publicKey, toPubkey: publicKey, lamports: 0 }))
       const sig = await sendTransaction(tx, conn)
+      setAnchors(recordAnchor({ sig, hash: hash.slice(0, 16), trades: account.trades.length, at: Date.now() }))
       setAnchorStatus(`Anchored on devnet ✓  ${sig} — verify: https://explorer.solana.com/tx/${sig}?cluster=devnet`)
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'unknown error'
@@ -630,6 +662,54 @@ function PaperApp() {
                 loading={chartLoading}
                 staleLabel={chartSource === 'snapshot' && snapshotAt ? `snapshot ${new Date(snapshotAt).toLocaleString()}` : null}
               />
+
+              <Panel title="Real perps — Jupiter · Solana mainnet (read-only)" right={<span className="text-[11px] normal-case text-dim">live · perps-api.jup.ag</span>}>
+                {jup === null ? (
+                  <p className="text-sm text-mut">{jupError ? 'Jupiter feed unavailable — retrying. Your paper prices above are unaffected.' : 'Loading live Jupiter perps data…'}</p>
+                ) : (
+                  <>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[640px] text-left text-sm">
+                        <thead>
+                          <tr className="text-[11px] uppercase tracking-wide text-dim">
+                            <th className="py-1 pr-2">Market</th><th className="py-1 pr-2">Jupiter perp price</th><th className="py-1 pr-2">Paper spot</th>
+                            <th className="py-1 pr-2">Spread</th><th className="py-1 pr-2">24h range</th><th className="py-1 pr-2">24h volume</th>
+                            <th className="py-1 pr-2">Long util.</th><th className="py-1 pr-2">Short util.</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {['SOL', 'BTC', 'ETH'].map((sym) => {
+                            const row = jup[sym]
+                            if (!row) return null
+                            const paper = prices?.[sym]?.price
+                            const spread = paper === undefined ? null : ((paper - row.price) / row.price) * 100
+                            return (
+                              <tr key={sym} className="border-t border-line font-mono text-[13px]">
+                                <td className="py-2 pr-2 font-sans font-bold">{sym}<span className="text-dim">/USD</span></td>
+                                <td className="py-2 pr-2 font-bold">${fmtPrice(sym, row.price)}</td>
+                                <td className="py-2 pr-2">{paper === undefined ? '—' : `$${fmtPrice(sym, paper)}`}</td>
+                                <td className={`py-2 pr-2 font-bold ${spread === null ? '' : Math.abs(spread) > 2 ? 'text-gold' : 'text-mut'}`}>
+                                  {spread === null ? '—' : `${spread >= 0 ? '+' : ''}${spread.toFixed(2)}%`}
+                                </td>
+                                <td className="py-2 pr-2">${fmtPrice(sym, row.low24h)} – ${fmtPrice(sym, row.high24h)}</td>
+                                <td className="py-2 pr-2">{fmtUsd(row.volume24h)}</td>
+                                <td className="py-2 pr-2">{row.longUtilization.toFixed(1)}%</td>
+                                <td className="py-2 pr-2">{row.shortUtilization.toFixed(1)}%</td>
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    <p className="mt-2 text-[11px] leading-relaxed text-dim">
+                      Jupiter Perpetuals is a real on-chain perps venue on Solana — these are its live mainnet numbers (read-only, no wallet, no signing).
+                      PaperMarkets paper-trades the same markets; the spread shows how far our paper spot sits from the real perp price.
+                      Borrow rates now: SOL long {jup.SOL ? `${jup.SOL.longBorrowRate}%` : '—'} / short {jup.SOL ? `${jup.SOL.shortBorrowRate}%` : '—'} per hour.
+                      Jupiter&apos;s open fee is {jup.SOL ? `${jup.SOL.openFee}%` : '—'} — the same 0.06% our paper trades charge.
+                    </p>
+                  </>
+                )}
+              </Panel>
 
               <Panel title={`Positions (${account.positions.length})`} right={<span className="text-xs text-mut">Unrealized PnL <span className={`font-mono font-bold ${totalUnrealized >= 0 ? 'text-up' : 'text-down'}`}>{fmtSigned(totalUnrealized)}</span></span>}>
                 {account.positions.length === 0 ? (
@@ -803,7 +883,7 @@ function PaperApp() {
               <p className="mb-3 text-sm leading-relaxed text-mut">
                 Your journal lives in your browser (localStorage). Anchoring writes a memo transaction to Solana devnet
                 containing the SHA-256 hash of your journal — a tamper-evident timestamp anyone can verify on the explorer.
-                It costs no real money: devnet SOL is free from the faucet, and the memo carries only a hash, never your data.
+                It costs no real money: devnet SOL is free from faucet.solana.com (works from a phone browser), and the memo carries only a hash, never your data.
               </p>
               <button
                 onClick={anchorJournal}
@@ -817,6 +897,26 @@ function PaperApp() {
               )}
               {anchorStatus && (
                 <p className="mt-3 break-all rounded border border-line bg-ink p-2 font-mono text-xs leading-relaxed text-mut">{anchorStatus}</p>
+              )}
+              {anchors.length > 0 && (
+                <div className="mt-3 border-t border-line pt-3">
+                  <h3 className="mb-1 text-xs font-bold uppercase tracking-wider text-mut">Anchored on devnet — verify on the explorer</h3>
+                  <div className="space-y-1">
+                    {anchors.map((a) => (
+                      <div key={a.sig} className="font-mono text-xs leading-relaxed">
+                        <a
+                          href={`https://explorer.solana.com/tx/${a.sig}?cluster=devnet`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="break-all text-teal hover:underline"
+                        >
+                          {a.sig.slice(0, 24)}…{a.sig.slice(-8)}
+                        </a>
+                        <span className="text-dim"> · {new Date(a.at).toLocaleString()} · journal {a.hash} · {a.trades} trades</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
               <div className="mt-3 border-t border-line pt-3 text-sm">
                 <div className="flex justify-between py-0.5"><span className="text-mut">Paper balance</span><span className="font-mono font-bold">{fmtUsd(account.balance)}</span></div>
@@ -845,7 +945,8 @@ function PaperApp() {
               <li><b className="text-txt">Perps:</b> go long or short SOL, BTC, ETH, JUP or BONK with 1–20x leverage. Prices and candles are live from CoinGecko. PnL, ROE and liquidation prices update on every tick; hit liquidation and the position closes automatically.</li>
               <li><b className="text-txt">Predictions:</b> buy YES or NO shares on price targets. A share costs its probability (e.g. $0.42) and pays $1 if you are right. At expiry the market resolves itself against the live CoinGecko price — YES wins if the price is above target. No oracle, no committee: the rule is one pure function in <span className="font-mono text-xs">src/lib/resolution.ts</span>.</li>
               <li><b className="text-txt">Copy trading:</b> mirror a simulated trader&apos;s open positions, scaled to your balance (they are labelled demo personas — the real board is keyed by wallet address). Your own account is ranked on the real board when a wallet is connected.</li>
-              <li><b className="text-txt">On-chain footprint (optional):</b> connect Phantom on devnet and anchor your trade journal — a memo transaction carrying only the SHA-256 hash of your journal. No real funds, ever.</li>
+              <li><b className="text-txt">Real perps, read live:</b> the panel under the chart shows Jupiter Perpetuals&apos; live mainnet prices, volume and long/short utilization — a real on-chain Solana perps venue, read-only. The spread column benchmarks our paper spot against the real perp price.</li>
+              <li><b className="text-txt">On-chain footprint (optional):</b> connect Phantom on devnet and anchor your trade journal — a memo transaction carrying only the SHA-256 hash of your journal. No real funds, ever. It needs a little devnet SOL in the wallet (free from faucet.solana.com — it works from a phone browser).</li>
             </ol>
           </div>
         </div>
