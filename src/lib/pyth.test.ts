@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { PublicKey } from '@solana/web3.js'
 import {
   PYTH_FEED_ACCOUNTS,
+  PYTH_RPC_ENDPOINTS,
   PYTH_STALE_AFTER_SEC,
   fetchPythPrices,
+  fetchPythPricesLive,
   formatPythAge,
   isPythStale,
   parsePythPriceUpdate,
@@ -97,6 +99,44 @@ describe('staleness + divergence', () => {
     expect(formatPythAge(90)).toBe('1m ago')
     expect(formatPythAge(3600)).toBe('1h ago')
     expect(formatPythAge(16 * 86400)).toBe('16.0d ago')
+  })
+})
+
+describe('fetchPythPricesLive — RPC fallback order', () => {
+  const nowSec = 1796313148 // fixture publishTime (1796313118) + 30s: SOL fresh
+  const liveConn: PythConnectionLike = {
+    getMultipleAccountsInfo: async () => [{ data: fixtureBytes() }, null, null, null, null],
+  }
+  const deadConn: PythConnectionLike = {
+    getMultipleAccountsInfo: async () => {
+      throw new Error('403 Access forbidden')
+    },
+  }
+  const emptyConn: PythConnectionLike = {
+    getMultipleAccountsInfo: async () => [null, null, null, null, null],
+  }
+
+  it('tries endpoints in order and returns the first that answers', async () => {
+    expect(PYTH_RPC_ENDPOINTS[0]).toContain('publicnode')
+    const tried: string[] = []
+    const { quotes, endpoint } = await fetchPythPricesLive(nowSec, (url) => {
+      tried.push(url)
+      return url === PYTH_RPC_ENDPOINTS[0] ? deadConn : liveConn
+    })
+    expect(tried).toEqual([PYTH_RPC_ENDPOINTS[0], PYTH_RPC_ENDPOINTS[1]])
+    expect(endpoint).toBe(PYTH_RPC_ENDPOINTS[1])
+    expect(quotes.SOL?.price).toBeCloseTo(67.76917579, 6)
+  })
+
+  it('skips an endpoint that answers with zero usable quotes', async () => {
+    const { endpoint } = await fetchPythPricesLive(nowSec, (url) =>
+      url === PYTH_RPC_ENDPOINTS[0] ? emptyConn : liveConn,
+    )
+    expect(endpoint).toBe(PYTH_RPC_ENDPOINTS[1])
+  })
+
+  it('throws only when every endpoint fails', async () => {
+    await expect(fetchPythPricesLive(nowSec, () => deadConn)).rejects.toThrow('403 Access forbidden')
   })
 })
 

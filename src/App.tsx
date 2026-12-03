@@ -19,7 +19,7 @@ import { COPY_TRADERS } from './lib/copyTraders'
 import { loadBoard, recordBoardEntry, shortWallet, type BoardEntry } from './lib/leaderboard'
 import { loadAnchors, recordAnchor, type AnchorRecord } from './lib/anchors'
 import { fetchJupiterMarkets, type JupiterMarket } from './lib/jupiter'
-import { fetchPythPrices, formatPythAge, isPythStale, pythDivergencePct, solscanAccountUrl, type PythQuote } from './lib/pyth'
+import { fetchPythPricesLive, formatPythAge, isPythStale, pythDivergencePct, solscanAccountUrl, type PythQuote } from './lib/pyth'
 import { liqPrice, loadAccount, openFee, resetAccount, saveAccount, uid, unrealizedPnl, type AccountState, type Position, type Side } from './lib/store'
 import { accountRisk, formatHolding, positionRisk } from './lib/risk'
 import {
@@ -227,6 +227,7 @@ function PaperApp() {
   // as Jupiter: a failed poll never touches the rest of the app.
   const [pyth, setPyth] = useState<Record<string, PythQuote | null> | null>(null)
   const [pythError, setPythError] = useState(false)
+  const [pythEndpoint, setPythEndpoint] = useState<string | null>(null)
   const [anchors, setAnchors] = useState<AnchorRecord[]>(loadAnchors)
   // Margin-call alerts — the app's ONE alert system (src/lib/alerts.ts).
   // Threshold is user-settable (default 10%); history persists in
@@ -375,17 +376,20 @@ function PaperApp() {
   }, [])
 
   // --- Pyth oracle, read on-chain (read-only, no wallet, no signing) ------
-  // One mainnet RPC call for all five feed accounts, polled every 30s.
-  // A feed that is missing or unparseable shows as unavailable for that
-  // row only; a stale feed (BONK has no live updater) shows STALE with
-  // its last publish time instead of a fresh-looking number.
+  // Tries the public mainnet RPCs in order (PublicNode first — the
+  // official endpoint 403s from some networks) and shows which one
+  // answered. Polled every 30s. A feed that is missing or unparseable
+  // shows as unavailable for that row only; a stale feed (BONK has no
+  // live updater) shows STALE with its last publish time instead of a
+  // fresh-looking number.
   useEffect(() => {
     let alive = true
     const load = async () => {
       try {
-        const data = await fetchPythPrices()
+        const { quotes, endpoint } = await fetchPythPricesLive()
         if (!alive) return
-        setPyth(data)
+        setPyth(quotes)
+        setPythEndpoint(endpoint)
         setPythError(false)
       } catch {
         if (alive) setPythError(true)
@@ -963,7 +967,7 @@ function PaperApp() {
                 )}
               </Panel>
 
-              <Panel title="Pyth oracle — on-chain prices · Solana mainnet (read-only)" right={<span className="text-[11px] normal-case text-dim">live · api.mainnet-beta.solana.com</span>}>
+              <Panel title="Pyth oracle — on-chain prices · Solana mainnet (read-only)" right={<span className="text-[11px] normal-case text-dim">live · {pythEndpoint ? new URL(pythEndpoint).host : 'mainnet RPC'}</span>}>
                 {pyth === null ? (
                   <p className="text-sm text-mut">{pythError ? 'Pyth feed unavailable — retrying. Your paper prices above are unaffected.' : 'Reading Pyth price-feed accounts on Solana mainnet…'}</p>
                 ) : (
@@ -1007,7 +1011,7 @@ function PaperApp() {
                       </table>
                     </div>
                     <p className="mt-2 text-[11px] leading-relaxed text-dim">
-                      Pyth Network pull-oracle feeds, read straight from their accounts on Solana mainnet (program <span className="font-mono">rec5EKMG…LtFJ</span>) — one RPC call, no API key, no wallet, no signing.
+                      Pyth Network pull-oracle feeds, read straight from their accounts on Solana mainnet (program <span className="font-mono">rec5EKMG…LtFJ</span>) — via a public mainnet RPC (PublicNode first, the official endpoint as fallback), no API key, no wallet, no signing.
                       Each price carries its confidence interval and publish time; the divergence column compares it with our paper spot.
                       BONK&apos;s feed has no live updater, so it shows STALE with its last publish time instead of a fresh-looking number.
                       Prediction markets still resolve on the CoinGecko rule in <span className="font-mono">src/lib/resolution.ts</span> — Pyth is an independent on-chain witness, not the resolver.

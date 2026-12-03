@@ -63,11 +63,13 @@ as memo transactions — without anyone spending a cent.
   unreachable.
 - **Pyth oracle — read on-chain (read-only)** — a panel under the Jupiter
   panel reads Pyth Network's live pull-oracle price-feed accounts straight
-  from Solana mainnet (one `getMultipleAccountsInfo` call, no API key, no
-  wallet, no signing): price, ± confidence interval and publish time per
-  market, plus the divergence from our paper spot and a Solscan link to
-  each feed account. Feed addresses were verified live 3 Dec 2026 and
-  cross-checked against CoinGecko in the same minute (all within 0.06%).
+  from Solana mainnet (via public mainnet RPCs — PublicNode first, the
+  official endpoint as fallback, since the official endpoint answers 403
+  from some networks; no API key, no wallet, no signing): price,
+  ± confidence interval and publish time per market, plus the divergence
+  from our paper spot and a Solscan link to each feed account. Feed
+  addresses were verified live 3 Dec 2026 and cross-checked against
+  CoinGecko in the same minute (all within 0.06%).
   The famous legacy SOL account `H6AR…` is frozen and is deliberately NOT
   used; the Pyth Hermes HTTP API is 401 from the build VM, so the app
   reads the accounts directly instead. BONK's pull feed has no live
@@ -75,7 +77,7 @@ as memo transactions — without anyone spending a cent.
   its last publish time instead of a fresh-looking number. Prediction
   markets still resolve on the CoinGecko rule — Pyth is an independent
   on-chain witness, not the resolver. Logic in `src/lib/pyth.ts`
-  (10 unit tests, including the real captured SOL account bytes as fixture).
+  (13 unit tests, including the real captured SOL account bytes as fixture).
 - **Prediction markets** — 6 pre-seeded Yes/No price-target markets
   (e.g. "SOL above $75 by Fri Dec 4?", "BTC above $62,000 by Tue Dec 8?").
   Shares cost their implied probability and pay $1.00 if they win. At
@@ -139,7 +141,7 @@ as memo transactions — without anyone spending a cent.
 ```bash
 npm install
 npm run dev      # local dev server, http://localhost:5173
-npm test         # 94 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share, alerts, pyth oracle
+npm test         # 97 unit tests (vitest): store, resolution, markets, prices fallback, leaderboard, tournament, risk, share, alerts, pyth oracle
 npm run build    # production static build in dist/
 npm run preview  # serve the production build locally
 ```
@@ -150,7 +152,7 @@ Deploy the contents of `dist/` to any static host (e.g. GitHub Pages).
 
 ```bash
 npm install
-npm test         # unit tests — must pass before any change lands (94 tests, vitest)
+npm test         # unit tests — must pass before any change lands (97 tests, vitest)
 npm run build    # typecheck (tsc) + production build; must be clean
 ```
 

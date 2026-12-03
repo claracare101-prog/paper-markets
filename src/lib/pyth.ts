@@ -38,6 +38,19 @@ import { Connection, PublicKey } from '@solana/web3.js'
 
 export const PYTH_RECEIVER_PROGRAM = 'rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ'
 export const PYTH_MAINNET_RPC = 'https://api.mainnet-beta.solana.com'
+// RPC endpoints tried IN ORDER until one answers with at least one live
+// quote (see fetchPythPricesLive). Proven from the browser itself
+// 3 Dec 2026 (in-page probe): PublicNode answers 200 from this VM's
+// egress; the official api.mainnet-beta.solana.com answers 403
+// "Access forbidden" through this egress (it answers 200 direct from
+// shell/Node, and its CORS preflight allows the Pages origin — so the
+// 403 is the egress IP, not the app). Real users hit these from their
+// own IPs, where the official endpoint normally answers; PublicNode
+// first makes the panel work even where it does not.
+export const PYTH_RPC_ENDPOINTS: string[] = [
+  'https://solana-rpc.publicnode.com',
+  'https://api.mainnet-beta.solana.com',
+]
 // Pull feeds are re-posted every few seconds while live. Past this age
 // the quote is labelled STALE, never silently served as fresh.
 export const PYTH_STALE_AFTER_SEC = 120
@@ -144,20 +157,13 @@ export interface PythConnectionLike {
   getMultipleAccountsInfo: (keys: PublicKey[]) => Promise<({ data: Uint8Array } | null)[]>
 }
 
-let sharedConnection: Connection | null = null
-
-function mainnetConnection(): Connection {
-  if (!sharedConnection) sharedConnection = new Connection(PYTH_MAINNET_RPC)
-  return sharedConnection
-}
-
 /**
- * Read every Pyth feed in ONE mainnet RPC call. A feed that is missing
+ * Read every Pyth feed in ONE RPC call. A feed that is missing
  * or unparseable is skipped (returned as null for that symbol) — one
  * dead feed must never kill the whole panel or the app.
  */
 export async function fetchPythPrices(
-  conn: PythConnectionLike = mainnetConnection(),
+  conn: PythConnectionLike,
   nowSec: number = Math.floor(Date.now() / 1000),
 ): Promise<Record<string, PythQuote | null>> {
   const symbols = Object.keys(PYTH_FEED_ACCOUNTS)
@@ -191,4 +197,34 @@ export async function fetchPythPrices(
 
 export function solscanAccountUrl(account: string): string {
   return `https://solscan.io/account/${account}`
+}
+
+export interface PythFetchResult {
+  quotes: Record<string, PythQuote | null>
+  endpoint: string
+}
+
+/**
+ * App-facing Pyth fetch: try the RPC endpoints in order and return the
+ * first one that answers with at least one live quote. An endpoint that
+ * throws (403, timeout, CORS) or answers with zero usable quotes is
+ * skipped silently — the panel shows which endpoint answered. Throws
+ * only when every endpoint failed, in which case the panel shows its
+ * retry note and the rest of the app is unaffected.
+ */
+export async function fetchPythPricesLive(
+  nowSec: number = Math.floor(Date.now() / 1000),
+  createConn: (url: string) => PythConnectionLike = (url: string) => new Connection(url),
+): Promise<PythFetchResult> {
+  let lastErr: unknown = new Error('no pyth RPC endpoints configured')
+  for (const endpoint of PYTH_RPC_ENDPOINTS) {
+    try {
+      const quotes = await fetchPythPrices(createConn(endpoint), nowSec)
+      if (Object.values(quotes).some((q) => q !== null)) return { quotes, endpoint }
+      lastErr = new Error(`no pyth quotes from ${endpoint}`)
+    } catch (e) {
+      lastErr = e
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('all pyth RPC endpoints failed')
 }
